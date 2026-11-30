@@ -84,7 +84,8 @@ impl Default for ViewSettings {
     fn default() -> Self {
         ViewSettings {
             // 雅黑在任何语言版本的 Windows 上都有，并且是简体中文字形。
-            font_face: "Microsoft YaHei UI".into(),
+            // 其他系统用系统默认字体（由 fontconfig 按语言挑选）。
+            font_face: if cfg!(windows) { "Microsoft YaHei UI".into() } else { String::new() },
             font_size: 13,
             line_spacing: 15,
             reflow: true,

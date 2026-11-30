@@ -151,7 +151,9 @@ cargo run --release -p reader-core --example inspect -- testdata\novel-50mb.txt 
 
 ### 文本框
 
-文本框是 wxWidgets 的 `wxTextCtrl`，在 Windows 上就是系统的 RichEdit 控件。为了让它适合阅读，[src/textbox.rs](src/textbox.rs) 直接给它发 Win32 消息，处理了几处 RichEdit 的行为：
+文本框是 wxWidgets 的 `wxTextCtrl`。wx 没有“首个可见字符”“是否滚到底”这类接口，[src/textbox.rs](src/textbox.rs) 直接调用原生控件：Windows 上它是 RichEdit，发 Win32 消息；Linux 上它是 GtkScrolledWindow 里的 GtkTextView，读写纵向的 GtkAdjustment。
+
+Windows 上还处理了几处 RichEdit 的行为：
 
 - 关掉自动字体绑定。开着时，RichEdit 按系统区域设置给汉字另选字体，日文系统上同一段文字会混用两种字形。
 - 判断“滚到底”前先看滚动条是否已禁用。内容不足一屏时 RichEdit 只把滚动条变灰，不更新范围，读到的是上一章的旧值。
@@ -167,17 +169,32 @@ wxDragon 在调用事件处理函数前，会把事件设为“继续交给原�
 $env:TXT_READER_LOG = "$env:TEMP\txt-reader.log"; cargo run --release -p txt-reader
 ```
 
+## 发布
+
+版本号只写在根目录 `Cargo.toml` 的 `[workspace.package]` 里，三个 crate 都继承它，“关于”对话框显示的也是它。
+
+发布流程在 GitHub Actions 上手动触发：网页上选 Actions → 发布 → Run workflow，或者：
+
+```powershell
+gh workflow run release.yml
+```
+
+流程构建 Windows x64 和 Linux x64 两个版本，以 `v<版本号>` 为 tag 发布，标记为最新版，不写说明。同一个版本号再发一次，会先删掉旧的 release 和 tag 再重建。所以发新版前要先改版本号。
+
+缓存用 Swatinem/rust-cache。wxWidgets 的源码和编译结果放在 `.wx` 目录，作为额外目录一起缓存，命中缓存时不用重新编译 wxWidgets。
+
 ## 目录结构
 
 | 路径 | 内容 |
 |---|---|
-| `src/` | 界面：主窗口 `reader.rs`、菜单 `menu.rs`、RichEdit 滚动控制 `textbox.rs`、调试日志 `debuglog.rs` |
+| `src/` | 界面：主窗口 `reader.rs`、菜单 `menu.rs`、原生文本框滚动控制 `textbox.rs`、调试日志 `debuglog.rs` |
 | `core/` | 与界面无关的部分：解码、章节识别、分段、排版、设置读写，可以单独测试。`examples/inspect.rs` 查看识别结果 |
 | `tools/gen-novel/` | 测试小说生成器 |
+| `.github/workflows/release.yml` | 发布流程 |
 | `testdata/` | 生成的测试数据，不进版本库 |
 
 ## 已知限制
 
 - 整个文件读进内存。1 GB 的 txt 要占用约 1 GB 内存。
-- 滚动查询和控制直接调用 Win32 的 RichEdit 消息，目前只支持 Windows。
+- 滚动查询和控制直接调用原生控件，目前只实现了 Windows 和 Linux（GTK）。在其他平台上编译会直接报错。
 - 文件打开后被修改，保存的阅读位置可能偏移。程序会把位置收拢到合法的字符边界，但不会自动校正到原来的段落。

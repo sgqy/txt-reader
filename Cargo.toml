@@ -1,9 +1,24 @@
-[package]
-name = "txt-reader"
+[workspace]
+members = [".", "core", "tools/gen-novel"]
+resolver = "3"
+
+# 版本号的唯一来源。各 crate 用 `version.workspace = true` 继承；
+# 程序里通过 CARGO_PKG_VERSION 读取，发布流程从 cargo metadata 读取并用作 tag（v<版本号>）。
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "超长 txt 小说阅读器（wxWidgets 原生界面）"
+license = "MIT"
+repository = "https://github.com/sgqy/txt-reader"
 publish = false
+
+[package]
+name = "txt-reader"
+description = "超长 txt 小说阅读器（wxWidgets 原生界面）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "txt-reader"
@@ -18,10 +33,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Wind
 
 [build-dependencies]
 embed-manifest = "1.5"
-
-[workspace]
-members = [".", "core", "tools/gen-novel"]
-resolver = "3"
 
 [profile.release]
 lto = "thin"

@@ -1,9 +1,11 @@
 [package]
 name = "reader-core"
-version = "0.1.0"
-edition = "2024"
 description = "txt-reader 的界面无关部分：编码识别、章节识别、分段、排版整理、设置读写"
-publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
 chardetng = "1.0"

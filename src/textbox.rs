@@ -1,9 +1,26 @@
 //! 只读文本框的滚动查询与控制。
 //!
-//! wxWidgets 没有“首个可见字符”“是否滚到底”这类接口，Windows 上直接给 RichEdit 发消息。
-//! 位置单位与 wxTextCtrl 一致：UTF-16 码元，换行算 1。
+//! wxWidgets 没有“首个可见字符”“是否滚到底”这类接口，这里直接调用原生控件：
+//! - Windows：wxTextCtrl 是 RichEdit，发 EM_* / WM_VSCROLL 消息；
+//! - Linux：wxTextCtrl 是 GtkScrolledWindow 里的 GtkTextView，用它的纵向 GtkAdjustment。
+//!
+//! 位置单位与 wxTextCtrl 一致：Windows 上是 UTF-16 码元，GTK 上是字符；换行都算 1。
+//! 排版结果按 UTF-16 计数，两者只在基本平面以外的字符（如 emoji）上相差，影响可以忽略。
 
 use wxdragon::prelude::*;
+
+#[derive(Debug, Clone, Copy)]
+pub enum Scroll {
+    LineUp,
+    LineDown,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!("文本框滚动控制目前只实现了 Windows 和 Linux（GTK）。");
 
 #[cfg(windows)]
 mod imp {
@@ -15,6 +32,8 @@ mod imp {
         SB_VERT, SCROLLBARINFO, SCROLLINFO, SIF_ALL, SPI_GETWHEELSCROLLLINES, SendMessageW, SystemParametersInfoW,
         WM_VSCROLL,
     };
+
+    use super::Scroll;
 
     // oleacc 的对象状态位（windows-sys 把它们放在 Accessibility 模块里，这里直接写值）。
     const STATE_SYSTEM_UNAVAILABLE: u32 = 0x0000_0001;
@@ -36,16 +55,6 @@ mod imp {
         let options = send(hwnd, EM_GETLANGOPTIONS, 0, 0);
         let cleared = options & !(IMF_AUTOFONT | IMF_AUTOFONTSIZEADJUST | IMF_DUALFONT);
         send(hwnd, EM_SETLANGOPTIONS, 0, cleared);
-    }
-
-    #[derive(Clone, Copy)]
-    pub enum Scroll {
-        LineUp,
-        LineDown,
-        PageUp,
-        PageDown,
-        Top,
-        Bottom,
     }
 
     fn send(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize {
@@ -126,18 +135,6 @@ mod imp {
         scroll_info(hwnd).is_none_or(|si| si.nPos + si.nPage as i32 >= si.nMax)
     }
 
-    /// 系统设置的“滚轮每格滚动行数”；设成“一次一屏”时返回 `None`。
-    pub fn wheel_lines() -> Option<u32> {
-        let mut lines: u32 = 3;
-        // SAFETY: SPI_GETWHEELSCROLLLINES 把结果写进 u32。
-        let ok = unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0) } != 0;
-        match (ok, lines) {
-            (false, _) => Some(3),
-            (true, u32::MAX) => None,
-            (true, n) => Some(n),
-        }
-    }
-
     pub fn scroll(hwnd: *mut c_void, how: Scroll) {
         let code = match how {
             Scroll::LineUp => SB_LINEUP,
@@ -149,62 +146,251 @@ mod imp {
         };
         send(hwnd, WM_VSCROLL, code as usize, 0);
     }
+
+    /// 按滚轮格数滚动（正数向下），每格滚动系统设置的行数；设成“一次一屏”时每格一屏。
+    pub fn scroll_wheel(hwnd: *mut c_void, notches: i32) {
+        let mut lines: u32 = 3;
+        // SAFETY: SPI_GETWHEELSCROLLLINES 把结果写进 u32。
+        let ok = unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0) } != 0;
+        let down = notches > 0;
+        let (count, how) = match (ok, lines) {
+            (true, u32::MAX) => (1, if down { Scroll::PageDown } else { Scroll::PageUp }),
+            (true, n) => (n, if down { Scroll::LineDown } else { Scroll::LineUp }),
+            (false, _) => (3, if down { Scroll::LineDown } else { Scroll::LineUp }),
+        };
+        for _ in 0..notches.unsigned_abs() * count {
+            scroll(hwnd, how);
+        }
+    }
 }
 
-#[cfg(windows)]
-pub use imp::Scroll;
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::ffi::{c_double, c_int, c_void};
+    use std::ptr::null_mut;
+
+    use super::Scroll;
+
+    type GType = usize;
+
+    #[repr(C)]
+    struct GdkRectangle {
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+    }
+
+    /// GtkTextIter 是调用方在栈上分配的不透明结构（GTK 3 里 80 字节），这里留足空间。
+    #[repr(C, align(8))]
+    struct GtkTextIter([u8; 128]);
+
+    #[link(name = "gtk-3")]
+    unsafe extern "C" {
+        fn gtk_text_view_get_type() -> GType;
+        fn gtk_scrolled_window_get_type() -> GType;
+        fn gtk_bin_get_child(bin: *mut c_void) -> *mut c_void;
+        fn gtk_scrollable_get_vadjustment(scrollable: *mut c_void) -> *mut c_void;
+        fn gtk_adjustment_get_value(adjustment: *mut c_void) -> c_double;
+        fn gtk_adjustment_get_lower(adjustment: *mut c_void) -> c_double;
+        fn gtk_adjustment_get_upper(adjustment: *mut c_void) -> c_double;
+        fn gtk_adjustment_get_page_size(adjustment: *mut c_void) -> c_double;
+        fn gtk_adjustment_get_step_increment(adjustment: *mut c_void) -> c_double;
+        fn gtk_adjustment_get_page_increment(adjustment: *mut c_void) -> c_double;
+        fn gtk_adjustment_set_value(adjustment: *mut c_void, value: c_double);
+        fn gtk_text_view_get_visible_rect(view: *mut c_void, rect: *mut GdkRectangle);
+        fn gtk_text_view_get_line_at_y(view: *mut c_void, iter: *mut GtkTextIter, y: c_int, line_top: *mut c_int);
+        fn gtk_text_iter_get_offset(iter: *const GtkTextIter) -> c_int;
+        fn gtk_text_view_get_buffer(view: *mut c_void) -> *mut c_void;
+        fn gtk_text_buffer_get_insert(buffer: *mut c_void) -> *mut c_void;
+        fn gtk_text_view_scroll_to_mark(
+            view: *mut c_void,
+            mark: *mut c_void,
+            within_margin: c_double,
+            use_align: c_int,
+            xalign: c_double,
+            yalign: c_double,
+        );
+    }
+
+    #[link(name = "gobject-2.0")]
+    unsafe extern "C" {
+        fn g_type_check_instance_is_a(instance: *mut c_void, iface_type: GType) -> c_int;
+    }
+
+    /// wxGTK 的多行 wxTextCtrl：GetHandle() 返回外层 GtkScrolledWindow，里面是 GtkTextView。
+    /// 拿不到 GtkTextView 时返回空指针，下面的函数都按“不可滚动”处理。
+    fn text_view(handle: *mut c_void) -> *mut c_void {
+        if handle.is_null() {
+            return null_mut();
+        }
+        // SAFETY: handle 是存活的 GtkWidget；类型检查函数只读对象头。
+        unsafe {
+            if g_type_check_instance_is_a(handle, gtk_text_view_get_type()) != 0 {
+                return handle;
+            }
+            if g_type_check_instance_is_a(handle, gtk_scrolled_window_get_type()) != 0 {
+                let child = gtk_bin_get_child(handle);
+                if !child.is_null() && g_type_check_instance_is_a(child, gtk_text_view_get_type()) != 0 {
+                    return child;
+                }
+            }
+        }
+        null_mut()
+    }
+
+    struct Adjustment {
+        ptr: *mut c_void,
+        value: f64,
+        lower: f64,
+        upper: f64,
+        page: f64,
+    }
+
+    fn adjustment(view: *mut c_void) -> Option<Adjustment> {
+        if view.is_null() {
+            return None;
+        }
+        // SAFETY: view 是 GtkTextView（实现 GtkScrollable）；返回的调整器归控件所有。
+        unsafe {
+            let ptr = gtk_scrollable_get_vadjustment(view);
+            if ptr.is_null() {
+                return None;
+            }
+            Some(Adjustment {
+                ptr,
+                value: gtk_adjustment_get_value(ptr),
+                lower: gtk_adjustment_get_lower(ptr),
+                upper: gtk_adjustment_get_upper(ptr),
+                page: gtk_adjustment_get_page_size(ptr),
+            })
+        }
+    }
+
+    pub fn disable_font_binding(_handle: *mut c_void) {}
+
+    /// 首个可见行的第一个字符位置。
+    pub fn top_position(handle: *mut c_void) -> i64 {
+        let view = text_view(handle);
+        if view.is_null() {
+            return 0;
+        }
+        let mut rect = GdkRectangle { x: 0, y: 0, width: 0, height: 0 };
+        let mut iter = GtkTextIter([0; 128]);
+        let mut line_top = 0;
+        // SAFETY: view 有效；rect、iter、line_top 都是调用方分配、GTK 填写的输出参数。
+        unsafe {
+            gtk_text_view_get_visible_rect(view, &mut rect);
+            gtk_text_view_get_line_at_y(view, &mut iter, rect.y, &mut line_top);
+            i64::from(gtk_text_iter_get_offset(&iter))
+        }
+    }
+
+    /// 让插入点所在的行成为首个可见行。调用前插入点已经放在 `_pos`。
+    /// 用 scroll_to_mark：版面还没算完时它会等算完再滚。
+    pub fn scroll_to_top(handle: *mut c_void, _pos: i64) {
+        let view = text_view(handle);
+        if view.is_null() {
+            return;
+        }
+        // SAFETY: view 有效；insert 标记归缓冲区所有。
+        unsafe {
+            let mark = gtk_text_buffer_get_insert(gtk_text_view_get_buffer(view));
+            gtk_text_view_scroll_to_mark(view, mark, 0.0, 1, 0.0, 0.0);
+        }
+    }
+
+    pub fn describe(handle: *mut c_void) -> String {
+        match adjustment(text_view(handle)) {
+            Some(a) => format!("value={:.0} page={:.0} lower={:.0} upper={:.0}", a.value, a.page, a.lower, a.upper),
+            None => "(no adjustment)".into(),
+        }
+    }
+
+    /// 已在最上面（或内容不足一屏）。
+    pub fn at_top(handle: *mut c_void) -> bool {
+        adjustment(text_view(handle)).is_none_or(|a| a.value <= a.lower + 0.5)
+    }
+
+    /// 已在最下面（或内容不足一屏）。
+    pub fn at_bottom(handle: *mut c_void) -> bool {
+        adjustment(text_view(handle)).is_none_or(|a| a.value + a.page >= a.upper - 0.5)
+    }
+
+    fn set_value(a: &Adjustment, value: f64) {
+        let value = value.clamp(a.lower, (a.upper - a.page).max(a.lower));
+        // SAFETY: a.ptr 是刚取到的调整器。
+        unsafe { gtk_adjustment_set_value(a.ptr, value) };
+    }
+
+    pub fn scroll(handle: *mut c_void, how: Scroll) {
+        let Some(a) = adjustment(text_view(handle)) else { return };
+        // SAFETY: a.ptr 是刚取到的调整器。
+        let (step, page) = unsafe { (gtk_adjustment_get_step_increment(a.ptr), gtk_adjustment_get_page_increment(a.ptr)) };
+        let target = match how {
+            Scroll::LineUp => a.value - step,
+            Scroll::LineDown => a.value + step,
+            Scroll::PageUp => a.value - page,
+            Scroll::PageDown => a.value + page,
+            Scroll::Top => a.lower,
+            Scroll::Bottom => a.upper,
+        };
+        set_value(&a, target);
+    }
+
+    /// 按滚轮格数滚动（正数向下）。每格的距离与 GTK 自己的滚轮一致：页高的 2/3 次方。
+    pub fn scroll_wheel(handle: *mut c_void, notches: i32) {
+        let Some(a) = adjustment(text_view(handle)) else { return };
+        set_value(&a, a.value + f64::from(notches) * a.page.powf(2.0 / 3.0));
+    }
+}
 
 /// 对 TextCtrl 的薄包装，集中所有平台相关的滚动操作。
 #[derive(Clone, Copy)]
 pub struct TextBox<'a>(pub &'a TextCtrl);
 
-#[cfg(windows)]
 impl TextBox<'_> {
-    fn hwnd(&self) -> *mut std::ffi::c_void {
+    fn handle(&self) -> *mut std::ffi::c_void {
         self.0.get_handle()
     }
 
+    /// 首个可见行的第一个字符位置。
     pub fn top_position(&self) -> i64 {
-        imp::top_position(self.hwnd())
+        imp::top_position(self.handle())
     }
 
-    /// 创建文本框后调用一次，见 [`imp::disable_font_binding`]。
+    /// 创建文本框后调用一次。Windows 上关掉 RichEdit 的自动字体绑定，其他平台什么也不做。
     pub fn disable_font_binding(&self) {
-        imp::disable_font_binding(self.hwnd());
+        imp::disable_font_binding(self.handle());
     }
 
     /// 把 `pos` 所在行滚到顶部，并把插入点放在那里（避免之后按键时视图跳回插入点）。
     pub fn scroll_to(&self, pos: i64) {
         self.0.set_insertion_point(pos);
-        imp::scroll_to_top(self.hwnd(), pos);
+        imp::scroll_to_top(self.handle(), pos);
     }
 
+    /// 已在最上面（或内容不足一屏）。
     pub fn at_top(&self) -> bool {
-        imp::at_top(self.hwnd())
+        imp::at_top(self.handle())
+    }
+
+    /// 已在最下面（或内容不足一屏）。
+    pub fn at_bottom(&self) -> bool {
+        imp::at_bottom(self.handle())
     }
 
     /// 滚动状态的文字描述，写调试日志用。
     pub fn describe(&self) -> String {
-        imp::describe(self.hwnd())
-    }
-
-    pub fn at_bottom(&self) -> bool {
-        imp::at_bottom(self.hwnd())
+        imp::describe(self.handle())
     }
 
     pub fn scroll(&self, how: Scroll) {
-        imp::scroll(self.hwnd(), how);
+        imp::scroll(self.handle(), how);
     }
 
-    /// 按滚轮格数滚动：正数向下。每格滚动系统设置的行数（或一屏）。
+    /// 按滚轮格数滚动：正数向下。
     pub fn scroll_wheel_notches(&self, notches: i32) {
-        let down = notches > 0;
-        let steps = match imp::wheel_lines() {
-            Some(lines) => (notches.unsigned_abs() * lines, if down { Scroll::LineDown } else { Scroll::LineUp }),
-            None => (notches.unsigned_abs(), if down { Scroll::PageDown } else { Scroll::PageUp }),
-        };
-        for _ in 0..steps.0 {
-            imp::scroll(self.hwnd(), steps.1);
-        }
+        imp::scroll_wheel(self.handle(), notches);
     }
 }

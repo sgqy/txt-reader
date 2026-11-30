@@ -1,7 +1,10 @@
 [package]
 name = "gen-novel"
-version = "0.1.0"
-edition = "2024"
-publish = false
+description = "生成格式混乱的超长中文假小说，用于测试 txt-reader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
