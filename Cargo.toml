@@ -5,7 +5,7 @@ resolver = "3"
 # 版本号的唯一来源。各 crate 用 `version.workspace = true` 继承；
 # 程序里通过 CARGO_PKG_VERSION 读取，发布流程从 cargo metadata 读取并用作 tag（v<版本号>）。
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/sgqy/txt-reader"
