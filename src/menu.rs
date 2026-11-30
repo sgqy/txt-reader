@@ -28,6 +28,14 @@ pub mod ids {
     pub const FIRST: Id = ID_HIGHEST + 32;
     pub const LAST: Id = ID_HIGHEST + 33;
     pub const LOCATE: Id = ID_HIGHEST + 34;
+    pub const BACK: Id = ID_HIGHEST + 35;
+    pub const FORWARD: Id = ID_HIGHEST + 36;
+
+    pub const BOOKMARK_ADD: Id = ID_HIGHEST + 40;
+    pub const BOOKMARK_LIST: Id = ID_HIGHEST + 41;
+
+    pub const SEARCH: Id = ID_HIGHEST + 50;
+    pub const RULES: Id = ID_HIGHEST + 51;
 
     pub const ABOUT: Id = ID_ABOUT;
 
@@ -74,6 +82,9 @@ pub fn build_menu_bar(recent: &[PathBuf]) -> MenuBar {
     view.append_submenu(spacing, "行距(&S)", "行距");
 
     let go = Menu::builder()
+        .append_item(ids::BACK, "后退(&B)\tAlt+Left", "回到跳转前的位置")
+        .append_item(ids::FORWARD, "前进(&W)\tAlt+Right", "撤销后退")
+        .append_separator()
         .append_item(ids::PREV, "上一章(&P)\tCtrl+PgUp", "跳到上一章")
         .append_item(ids::NEXT, "下一章(&N)\tCtrl+PgDn", "跳到下一章")
         .append_separator()
@@ -83,12 +94,24 @@ pub fn build_menu_bar(recent: &[PathBuf]) -> MenuBar {
         .append_item(ids::LOCATE, "在章节列表中定位(&C)\tCtrl+L", "显示章节列表并选中当前章节")
         .build();
 
+    let bookmarks = Menu::builder()
+        .append_item(ids::BOOKMARK_ADD, "添加书签(&A)\tCtrl+D", "在当前位置添加书签")
+        .append_item(ids::BOOKMARK_LIST, "书签列表(&L)...\tCtrl+B", "查看、跳转、删除本书的书签")
+        .build();
+
+    let tools = Menu::builder()
+        .append_item(ids::SEARCH, "全文搜索(&F)...\tCtrl+F", "在全书中搜索文字或正则表达式")
+        .append_item(ids::RULES, "替换规则(&R)...\tCtrl+H", "设置显示时替换的文字（不改文件）")
+        .build();
+
     let help = Menu::builder().append_item(ids::ABOUT, "关于(&A)", "关于本程序").build();
 
     MenuBar::builder()
         .append(file, "文件(&F)")
         .append(view, "视图(&V)")
         .append(go, "跳转(&G)")
+        .append(bookmarks, "书签(&B)")
+        .append(tools, "工具(&T)")
         .append(help, "帮助(&H)")
         .build()
 }

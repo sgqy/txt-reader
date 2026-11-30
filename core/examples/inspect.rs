@@ -2,7 +2,7 @@
 //!
 //! cargo run -p reader-core --release --example inspect -- <文件> [起始段号] [段数]
 
-use reader_core::{Book, RenderOptions, render};
+use reader_core::{Book, RenderOptions, Replacer, render};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -26,7 +26,7 @@ fn main() {
         book.load_time
     );
     for (i, seg) in book.segments.iter().enumerate().skip(first).take(count) {
-        let r = render(&book.text, seg.range.clone(), &book.headings_in(i), RenderOptions::default());
+        let r = render(&book.text, seg.range.clone(), &book.headings_in(i), RenderOptions::default(), &Replacer::default());
         let head: String = r.text.chars().take(30).collect::<String>().replace('\n', "⏎");
         println!(
             "段 {i:>5}  {:>9}..{:<9} 目录 {:>4} {:<24} 显示 {:>6} 单位 截断 {:>4}  {head}",

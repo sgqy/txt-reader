@@ -8,8 +8,10 @@
 //! 同时记录“显示位置 ↔ 原文字节偏移”的锚点，用来保存和恢复阅读位置。
 //! 显示位置以 UTF-16 码元计（Windows 文本框的位置单位，换行算 1）。
 
+use std::borrow::Cow;
 use std::ops::Range;
 
+use crate::replace::Replacer;
 use crate::toc::is_blank;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +62,57 @@ impl Rendered {
         }
     }
 
+    /// 在显示文字里找离 `around`（UTF-16 位置）最近的 `needle`，返回它的 UTF-16 范围。
+    /// 用于跳到搜索结果：排版选项变过时，按原文偏移估出的位置会有偏差，这里校正到真正的匹配处。
+    pub fn find_near(&self, needle: &str, around: usize) -> Option<Range<usize>> {
+        if needle.is_empty() {
+            return None;
+        }
+        let len = needle.encode_utf16().count();
+        let (mut byte, mut units) = (0usize, 0usize);
+        let mut best: Option<usize> = None;
+        for (start, _) in self.text.match_indices(needle) {
+            units += self.text[byte..start].encode_utf16().count();
+            byte = start;
+            if best.is_none_or(|b| units.abs_diff(around) < b.abs_diff(around)) {
+                best = Some(units);
+            } else if units > around {
+                break;
+            }
+        }
+        best.map(|start| start..start + len)
+    }
+
+    /// 从显示位置 `disp` 起找第一行正文，取最多 `max_chars` 个字（去掉行首空白），用作书签摘录。
+    /// 跳过空行和标题行（标题已经单独记下）；之后没有正文时退回第一行非空文字。
+    pub fn excerpt(&self, disp: usize, max_chars: usize) -> String {
+        let (mut byte, mut units) = (self.text.len(), 0);
+        let mut counted = 0;
+        for (i, c) in self.text.char_indices() {
+            if counted >= disp {
+                byte = i;
+                units = counted;
+                break;
+            }
+            counted += c.len_utf16();
+        }
+        let mut fallback = None;
+        for line in self.text[byte..].split('\n') {
+            let line_units = units;
+            units += line.encode_utf16().count() + 1;
+            if line.chars().all(is_blank) {
+                continue;
+            }
+            let text = line.trim_start_matches(is_blank);
+            if self.headings.iter().any(|h| h.contains(&line_units)) {
+                fallback.get_or_insert(text);
+                continue;
+            }
+            return text.chars().take(max_chars).collect();
+        }
+        fallback.unwrap_or("").chars().take(max_chars).collect()
+    }
+
     /// 原文字节偏移 → 显示位置。
     pub fn to_disp(&self, src: usize) -> usize {
         let i = self.anchors.partition_point(|a| a.src <= src).saturating_sub(1);
@@ -75,10 +128,19 @@ impl Rendered {
 }
 
 /// 排版 `text[range]`。`headings` 是段内标题的绝对范围（按偏移排序）。
-pub fn render(text: &str, range: Range<usize>, headings: &[Range<usize>], opts: RenderOptions) -> Rendered {
+/// `replacer` 是替换规则，作用在每个显示段落上（原样模式下作用在每行上）。
+pub fn render(
+    text: &str,
+    range: Range<usize>,
+    headings: &[Range<usize>],
+    opts: RenderOptions,
+    replacer: &Replacer,
+) -> Rendered {
     let mut out = Output::new(range.start);
-    let wrap_width = if opts.reflow { reflow(text, range.clone(), headings, opts, &mut out) } else {
-        raw(text, range.clone(), &mut out);
+    let wrap_width = if opts.reflow {
+        reflow(text, range.clone(), headings, opts, replacer, &mut out)
+    } else {
+        raw(text, range.clone(), replacer, &mut out);
         None
     };
     // 去掉末尾空行，以及指向被去掉部分的锚点。
@@ -121,13 +183,10 @@ impl Output {
         self.units += c.len_utf16();
     }
 
-    fn push_str(&mut self, s: &str, strip_invisible: bool) {
-        for c in s.chars() {
-            match c {
-                '\0' => {}
-                '\u{200B}' | '\u{FEFF}' if strip_invisible => {}
-                _ => self.push(c),
-            }
+    /// 追加文字，去掉 NUL（界面层把文字转成 C 字符串，NUL 会截断）。
+    fn push_str(&mut self, s: &str) {
+        for c in s.chars().filter(|&c| c != '\0') {
+            self.push(c);
         }
     }
 }
@@ -152,10 +211,15 @@ fn lines(text: &str, range: Range<usize>) -> impl Iterator<Item = (usize, &str)>
     })
 }
 
-fn raw(text: &str, range: Range<usize>, out: &mut Output) {
+fn raw(text: &str, range: Range<usize>, replacer: &Replacer, out: &mut Output) {
     for (src, line) in lines(text, range) {
+        let line = replacer.apply(line);
+        // 被规则替换成空白的行整行不显示（原本就是空行的保留）。
+        if matches!(line, Cow::Owned(_)) && line.chars().all(is_blank) {
+            continue;
+        }
         out.anchor(src);
-        out.push_str(line, false);
+        out.push_str(&line);
         out.push('\n');
     }
 }
@@ -179,44 +243,99 @@ enum Para<'a> {
     Text(Vec<Piece<'a>>),
 }
 
-fn reflow(text: &str, range: Range<usize>, headings: &[Range<usize>], opts: RenderOptions, out: &mut Output) -> Option<usize> {
+/// 清理并（按需）替换后待输出的段落。
+struct OutPara {
+    heading: bool,
+    indent: bool,
+    /// 各片段：原文起点和清理后的文字。替换规则改动了段落时合并成一个片段。
+    parts: Vec<(usize, String)>,
+}
+
+impl OutPara {
+    fn from_para(para: &Para, indent: bool) -> OutPara {
+        /// 去掉片段首尾空白，返回去掉行首空白后的原文起点和文字。
+        fn trim<'a>(p: &Piece<'a>) -> (usize, &'a str) {
+            let lead = p.text.trim_start_matches(is_blank);
+            (p.src + (p.text.len() - lead.len()), lead.trim_end_matches(is_blank))
+        }
+        match para {
+            Para::Heading(p) | Para::Separator(p) => {
+                let (src, t) = trim(p);
+                OutPara { heading: matches!(para, Para::Heading(_)), indent: false, parts: vec![(src, collapse_blanks(t))] }
+            }
+            Para::Text(pieces) => OutPara {
+                heading: false,
+                indent,
+                parts: pieces.iter().map(trim).map(|(src, t)| (src, strip_invisible(t))).collect(),
+            },
+        }
+    }
+
+    /// 应用替换规则。改动了就合并成一个片段（段内锚点失效，只留段首）。
+    fn replace(&mut self, replacer: &Replacer) {
+        if replacer.is_empty() {
+            return;
+        }
+        let joined: String = self.parts.iter().map(|(_, t)| t.as_str()).collect();
+        if let Cow::Owned(replaced) = replacer.apply(&joined) {
+            let src = self.parts.first().map_or(0, |(s, _)| *s);
+            let cleaned = strip_invisible(replaced.trim_matches(is_blank));
+            self.parts = vec![(src, if self.heading { collapse_blanks(&cleaned) } else { cleaned })];
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.parts.iter().all(|(_, t)| t.is_empty())
+    }
+}
+
+fn reflow(
+    text: &str,
+    range: Range<usize>,
+    headings: &[Range<usize>],
+    opts: RenderOptions,
+    replacer: &Replacer,
+    out: &mut Output,
+) -> Option<usize> {
     let pieces = split_pieces(text, range, headings);
     let wrap = detect_wrap_width(&pieces);
     let paras = assemble(&pieces, wrap);
 
+    let mut first = true;
     let mut prev_heading = false;
-    for (i, para) in paras.iter().enumerate() {
-        let is_heading = matches!(para, Para::Heading(_));
-        if i > 0 {
+    for para in &paras {
+        let mut p = OutPara::from_para(para, opts.indent);
+        p.replace(replacer);
+        // 被替换规则删空的段落整段不显示。
+        if p.is_empty() {
+            continue;
+        }
+        if !first {
             out.push('\n');
-            if opts.blank_line || is_heading || prev_heading {
+            if opts.blank_line || p.heading || prev_heading {
                 out.push('\n');
             }
         }
-        prev_heading = is_heading;
-        match para {
-            Para::Heading(p) | Para::Separator(p) => {
-                let trimmed = p.text.trim_start_matches(is_blank);
-                out.anchor(p.src + (p.text.len() - trimmed.len()));
-                let start = out.units;
-                push_collapsed(out, trimmed.trim_end_matches(is_blank));
-                if is_heading {
-                    out.headings.push(start..out.units);
-                }
-            }
-            Para::Text(parts) => {
-                if opts.indent {
-                    out.push_str("\u{3000}\u{3000}", false);
-                }
-                for p in parts {
-                    let trimmed = p.text.trim_start_matches(is_blank);
-                    out.anchor(p.src + (p.text.len() - trimmed.len()));
-                    out.push_str(trimmed.trim_end_matches(is_blank), true);
-                }
-            }
+        first = false;
+        prev_heading = p.heading;
+        if p.indent {
+            out.push_str("\u{3000}\u{3000}");
+        }
+        let start = out.units;
+        for (src, t) in &p.parts {
+            out.anchor(*src);
+            out.push_str(t);
+        }
+        if p.heading {
+            out.headings.push(start..out.units);
         }
     }
     wrap
+}
+
+/// 去掉 NUL、零宽空格和 BOM。
+fn strip_invisible(s: &str) -> String {
+    s.chars().filter(|&c| !matches!(c, '\0' | '\u{200B}' | '\u{FEFF}')).collect()
 }
 
 /// 把行按标题位置切开：标题自成一块，同一行标题前后的文字各自成块。
@@ -316,20 +435,22 @@ fn assemble<'a>(pieces: &[Piece<'a>], wrap: Option<usize>) -> Vec<Para<'a>> {
     paras
 }
 
-/// 标题里的连续空白折叠成一个半角空格。
-fn push_collapsed(out: &mut Output, s: &str) {
+/// 标题、分割线里的连续空白折叠成一个半角空格，并去掉 NUL。
+fn collapse_blanks(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
     let mut pending = false;
     for c in s.chars().filter(|&c| c != '\0') {
         if is_blank(c) {
             pending = true;
         } else {
-            if pending {
+            if pending && !out.is_empty() {
                 out.push(' ');
-                pending = false;
             }
+            pending = false;
             out.push(c);
         }
     }
+    out
 }
 
 #[cfg(test)]
@@ -342,7 +463,7 @@ mod tests {
         let mut all = String::new();
         let mut last = None;
         for i in 0..book.segments.len() {
-            let r = render(&book.text, book.segments[i].range.clone(), &book.headings_in(i), opts);
+            let r = render(&book.text, book.segments[i].range.clone(), &book.headings_in(i), opts, &Replacer::default());
             if !all.is_empty() {
                 all.push('\n');
             }
@@ -361,7 +482,7 @@ mod tests {
     #[test]
     fn raw_mode_only_normalizes_newlines() {
         let text = "第一章 甲\r\n　　正文\r第二行\n\n";
-        let r = render(text, 0..text.len(), &[], RenderOptions { reflow: false, ..Default::default() });
+        let r = render(text, 0..text.len(), &[], RenderOptions { reflow: false, ..Default::default() }, &Replacer::default());
         assert_eq!(r.text, "第一章 甲\n　　正文\n第二行");
         assert_eq!(r.units, r.text.encode_utf16().count());
     }
@@ -407,7 +528,7 @@ mod tests {
         let body: String = (0..50).map(|i| format!("　　第{i}段正文，内容内容内容。\r\n")).collect();
         let text = format!("第一章 甲\r\n{body}");
         let book = Book::from_text(text.clone());
-        let r = render(&book.text, book.segments[0].range.clone(), &book.headings_in(0), RenderOptions::default());
+        let r = render(&book.text, book.segments[0].range.clone(), &book.headings_in(0), RenderOptions::default(), &Replacer::default());
         // 每个段落开头的原文偏移都能映射回显示文字里同一段落的开头。
         for i in [0, 7, 49] {
             let needle = format!("第{i}段正文");
@@ -419,5 +540,49 @@ mod tests {
         }
         assert_eq!(r.to_src(0), 0);
         assert_eq!(r.to_src(r.units), text.len());
+    }
+
+    fn replacer(rules: &[(&str, &str, bool)]) -> Replacer {
+        let rules: Vec<_> = rules
+            .iter()
+            .map(|&(p, r, regex)| crate::ReplaceRule { pattern: p.into(), replacement: r.into(), regex, ..Default::default() })
+            .collect();
+        Replacer::compile(&rules).0
+    }
+
+    #[test]
+    fn replace_rules_change_and_remove_paragraphs() {
+        let text = "第一章 甲（求订阅）\n林凡推开了房门。\n最新章节请到某某书屋阅读。\n林凡走了。";
+        let book = Book::from_text(text.to_string());
+        let rules = replacer(&[("林凡", "张三", false), (r"^最新章节.*$", "", true), ("（求订阅）", "", false)]);
+        let r = render(&book.text, book.segments[0].range.clone(), &book.headings_in(0), RenderOptions::default(), &rules);
+        assert_eq!(r.text, "第一章 甲\n\n　　张三推开了房门。\n　　张三走了。");
+        assert_eq!(r.headings.len(), 1);
+        // 被改动段落的段首仍能映射回原文。
+        let src = text.find("林凡走了").unwrap();
+        let disp = r.text[..r.text.find("张三走了").unwrap()].encode_utf16().count();
+        assert_eq!(r.to_src(disp), src);
+    }
+
+    #[test]
+    fn find_near_and_excerpt() {
+        let text = "第一章 甲\n林凡来了。\n\n林凡又来了。\n";
+        let book = Book::from_text(text.to_string());
+        let r = render(&book.text, book.segments[0].range.clone(), &book.headings_in(0), RenderOptions::default(), &Replacer::default());
+        // r.text = "第一章 甲\n\n　　林凡来了。\n　　林凡又来了。"
+        let second = r.text[..r.text.rfind("林凡").unwrap()].encode_utf16().count();
+        assert_eq!(r.find_near("林凡", second + 3), Some(second..second + 2));
+        assert_eq!(r.find_near("林凡", 0).map(|x| x.start), Some(9));
+        assert_eq!(r.find_near("不存在", 0), None);
+        assert_eq!(r.excerpt(0, 3), "林凡来"); // 跳过标题行
+        assert_eq!(r.excerpt(6, 10), "林凡来了。"); // 从空行开始时取下一行
+    }
+
+    #[test]
+    fn replace_rules_in_raw_mode_drop_emptied_lines() {
+        let text = "第一章 甲\n广告行\n\n正文。";
+        let rules = replacer(&[("广告行", "", false)]);
+        let r = render(text, 0..text.len(), &[], RenderOptions { reflow: false, ..Default::default() }, &rules);
+        assert_eq!(r.text, "第一章 甲\n\n正文。");
     }
 }

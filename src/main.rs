@@ -8,9 +8,12 @@
 
 #![windows_subsystem = "windows"]
 
+mod bookmark_window;
 mod debuglog;
 mod menu;
 mod reader;
+mod rules_dialog;
+mod search_window;
 mod sysfont;
 mod textbox;
 

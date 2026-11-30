@@ -10,6 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::replace::ReplaceRule;
+
 pub const MAX_RECENT: usize = 10;
 pub const MAX_BOOKS: usize = 200;
 
@@ -20,7 +22,9 @@ pub struct Settings {
     pub view: ViewSettings,
     /// 最近打开的文件，最新的在前。
     pub recent: Vec<PathBuf>,
-    /// 每本书的阅读进度。
+    /// 显示时的替换规则，按顺序应用，对所有书生效。
+    pub replace_rules: Vec<ReplaceRule>,
+    /// 每本书的阅读进度和书签。
     pub books: Vec<BookProgress>,
 }
 
@@ -72,6 +76,32 @@ pub struct BookProgress {
     /// 最后阅读时间（Unix 秒）。
     #[serde(default)]
     pub last_read: u64,
+    /// 书签，按位置排序。用 [`Settings::bookmarks_mut`] 修改。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bookmarks: Vec<Bookmark>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bookmark {
+    /// 解码后文本的字节偏移。
+    pub offset: usize,
+    /// 所在章节标题（添加时记下，只用于显示）。
+    #[serde(default)]
+    pub chapter: String,
+    /// 书签处的一小段文字（只用于显示）。
+    #[serde(default)]
+    pub excerpt: String,
+    #[serde(default)]
+    pub note: String,
+    /// 添加时间（Unix 秒）。
+    #[serde(default)]
+    pub created: u64,
+}
+
+impl Bookmark {
+    pub fn new(offset: usize, chapter: String, excerpt: String) -> Bookmark {
+        Bookmark { offset, chapter, excerpt, note: String::new(), created: unix_now() }
+    }
 }
 
 impl Default for WindowSettings {
@@ -162,11 +192,62 @@ impl Settings {
         self.books.iter().find(|b| same_path(&b.path, path))
     }
 
-    /// 记录阅读进度，并把这本书移到最前。
+    /// 记录阅读进度，并把这本书移到最前。书签保持原样，`progress.bookmarks` 被忽略。
     pub fn update_book(&mut self, progress: BookProgress) {
-        self.books.retain(|b| !same_path(&b.path, &progress.path));
-        self.books.insert(0, BookProgress { last_read: unix_now(), ..progress });
-        self.books.truncate(MAX_BOOKS);
+        let bookmarks = match self.books.iter().position(|b| same_path(&b.path, &progress.path)) {
+            Some(i) => self.books.remove(i).bookmarks,
+            None => Vec::new(),
+        };
+        self.books.insert(0, BookProgress { last_read: unix_now(), bookmarks, ..progress });
+        self.trim_books();
+    }
+
+    /// 超出上限时丢掉最久没读的书，但不丢有书签的。
+    fn trim_books(&mut self) {
+        let mut kept = 0;
+        self.books.retain(|b| {
+            kept += 1;
+            kept <= MAX_BOOKS || !b.bookmarks.is_empty()
+        });
+    }
+
+    pub fn bookmarks(&self, path: &Path) -> &[Bookmark] {
+        self.book(path).map_or(&[], |b| b.bookmarks.as_slice())
+    }
+
+    /// 这本书的书签列表，可修改。书目里还没有这本书时先建一条。改完后调用方应保持按位置排序。
+    pub fn bookmarks_mut(&mut self, path: &Path) -> &mut Vec<Bookmark> {
+        let index = match self.books.iter().position(|b| same_path(&b.path, path)) {
+            Some(i) => i,
+            None => {
+                self.books.insert(
+                    0,
+                    BookProgress {
+                        path: path.to_path_buf(),
+                        offset: 0,
+                        file_size: 0,
+                        chapter: String::new(),
+                        progress: 0.0,
+                        last_read: unix_now(),
+                        bookmarks: Vec::new(),
+                    },
+                );
+                0
+            }
+        };
+        &mut self.books[index].bookmarks
+    }
+
+    /// 添加书签，保持按位置排序；同一位置已有书签时不重复添加。返回它在列表中的序号。
+    pub fn add_bookmark(&mut self, path: &Path, bookmark: Bookmark) -> usize {
+        let list = self.bookmarks_mut(path);
+        match list.binary_search_by_key(&bookmark.offset, |b| b.offset) {
+            Ok(i) => i,
+            Err(i) => {
+                list.insert(i, bookmark);
+                i
+            }
+        }
     }
 
     pub fn push_recent(&mut self, path: &Path) {
@@ -221,12 +302,22 @@ mod tests {
             chapter: "第一章 初入江湖".into(),
             progress: 0.25,
             last_read: 0,
+            bookmarks: Vec::new(),
         });
+        let book = Path::new(r"C:\书\小说.txt");
+        s.add_bookmark(book, Bookmark::new(500, "第二章".into(), "摘录二".into()));
+        s.add_bookmark(book, Bookmark::new(100, "第一章".into(), "摘录一".into()));
+        s.replace_rules.push(ReplaceRule { pattern: "林凡".into(), replacement: "张三".into(), ..Default::default() });
+        // 记录进度不影响书签。
+        s.update_book(BookProgress { offset: 777, ..s.book(book).unwrap().clone() });
         s.save(&path).unwrap();
         let (loaded, err) = Settings::load(&path);
         assert!(err.is_none());
         assert_eq!(loaded.view.font_size, 16);
-        assert_eq!(loaded.book(Path::new(r"c:\书\小说.txt")).unwrap().offset, 12345);
+        let entry = loaded.book(Path::new(r"c:\书\小说.txt")).unwrap();
+        assert_eq!(entry.offset, 777);
+        assert_eq!(entry.bookmarks.iter().map(|b| b.offset).collect::<Vec<_>>(), [100, 500]);
+        assert_eq!(loaded.replace_rules, s.replace_rules);
         assert_eq!(loaded.recent.len(), 1);
     }
 

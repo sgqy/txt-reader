@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use reader_core::{Book, EntryKind, RenderOptions, render};
+use reader_core::{Book, EntryKind, RenderOptions, Replacer, render};
 
 const BOM_LEN: usize = 3;
 
@@ -122,7 +122,7 @@ fn generated_novel() {
     let mut total_units = 0;
     let mut wrapped_segments = 0;
     for i in 0..book.segments.len() {
-        let r = render(&book.text, book.segments[i].range.clone(), &book.headings_in(i), opts);
+        let r = render(&book.text, book.segments[i].range.clone(), &book.headings_in(i), opts, &Replacer::default());
         assert!(!r.text.contains(['\r', '\0', '\u{200B}']), "第 {i} 段含有未清理的字符");
         assert_eq!(r.units, r.text.encode_utf16().count());
         total_units += r.units;
@@ -135,4 +135,20 @@ fn generated_novel() {
         total_units,
         wrapped_segments
     );
+
+    // 全文搜索：普通文本和正则各一次。
+    use reader_core::search::{Query, search};
+    use std::sync::atomic::AtomicBool;
+    for (text, regex) in [("推开了房门", false), (r"第[一二三四五六七八九十]+次来到\S{2,4}了", true)] {
+        let started = Instant::now();
+        let re = Query { text: text.into(), regex, case_sensitive: true }.compile().unwrap();
+        let out = search(&book, opts, &Replacer::default(), &re, 100_000, &AtomicBool::new(false), |_, _| {});
+        eprintln!("搜索 {text:?}：{} 处，用时 {:.2?}", out.hits.len(), started.elapsed());
+        assert!(!out.hits.is_empty() && !out.truncated);
+        // 每个结果都能在对应段里按原文位置找回。
+        let hit = &out.hits[out.hits.len() / 2];
+        let r = render(&book.text, book.segments[hit.segment].range.clone(), &book.headings_in(hit.segment), opts, &Replacer::default());
+        let found = r.find_near(&hit.matched, r.to_disp(hit.src)).expect("找回匹配");
+        assert_eq!(found.start, hit.disp);
+    }
 }

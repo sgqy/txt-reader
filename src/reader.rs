@@ -9,17 +9,22 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reader_core::settings::{self, BookProgress, Settings};
-use reader_core::{Book, EntryKind, LoadError, RenderOptions, Rendered, TocEntry, render};
+use reader_core::{
+    Book, Bookmark, EntryKind, History, LoadError, RenderOptions, Rendered, ReplaceRule, Replacer, TocEntry, render,
+};
 use wxdragon::dnd::FileDropTarget;
 use wxdragon::prelude::*;
 use wxdragon::widgets::list_ctrl::{ListColumnFormat, ListItemState};
 use wxdragon::widgets::textctrl::TextAttr;
 
+use crate::bookmark_window::BookmarkWindow;
 use crate::debuglog::dlog;
 use crate::menu::{self, SPACINGS, ids};
+use crate::search_window::SearchWindow;
 use crate::sysfont;
 use crate::textbox::{Scroll, TextBox};
 
@@ -43,8 +48,8 @@ thread_local! {
     static READER: RefCell<Option<Rc<Reader>>> = const { RefCell::new(None) };
 }
 
-/// 在主线程里取得主窗口对象。窗口还没建好或已关闭时返回 `None`。
-fn with_reader<R>(f: impl FnOnce(&Reader) -> R) -> Option<R> {
+/// 在主线程里取得主窗口对象。窗口还没建好或已关闭时返回 `None`。子窗口也通过它访问主窗口。
+pub fn with_reader<R>(f: impl FnOnce(&Reader) -> R) -> Option<R> {
     let reader = READER.with(|r| r.borrow().clone());
     reader.map(|r| f(&r))
 }
@@ -55,6 +60,38 @@ enum Target {
     End,
     /// 原文字节偏移。
     Src(usize),
+}
+
+/// 非模态子窗口按 Esc 时隐藏，并把焦点还给主窗口。返回是否处理了这个按键。
+/// Windows 上对话框自带这个行为，GTK 上没有，所以统一自己处理。
+pub fn hide_on_escape(dialog: &wxdragon::dialogs::Dialog, event: &WindowEventData) -> bool {
+    let WindowEventData::Keyboard(key) = event else { return false };
+    if key.get_key_code() != Some(WXK_ESCAPE) {
+        return false;
+    }
+    dialog.show(false);
+    with_reader(|r| {
+        r.frame.raise();
+        r.text.set_focus();
+    });
+    true
+}
+
+/// 跳转的来源。同一来源的连续跳转（例如在搜索结果里逐条看）只记一次历史，
+/// 后退时直接回到开始跳转之前的位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JumpKind {
+    Toc,
+    Search,
+    Bookmark,
+    Other,
+}
+
+/// 子窗口排版搜索结果时需要的东西：当前书和排版条件。
+pub struct RenderContext {
+    pub book: Arc<Book>,
+    pub opts: RenderOptions,
+    pub replacer: Arc<Replacer>,
 }
 
 struct View {
@@ -68,8 +105,13 @@ struct View {
 
 struct State {
     settings: Settings,
-    book: Option<Rc<Book>>,
+    book: Option<Arc<Book>>,
     view: Option<View>,
+    /// 由设置里的替换规则编译而来。
+    replacer: Arc<Replacer>,
+    history: History,
+    /// 上一次跳转的来源；翻页、滚动后清空。
+    last_jump: Option<JumpKind>,
     /// 每次打开文件加一；后台加载完成时用它丢弃过期结果。
     load_generation: u64,
     last_turn: Instant,
@@ -95,6 +137,9 @@ pub struct Reader {
     syncing_toc: Cell<bool>,
     /// 不足一格的滚轮量（高精度滚轮、触控板）。
     wheel_remainder: Cell<i32>,
+    /// 非模态子窗口，第一次打开时创建，关闭时只隐藏。
+    search_window: RefCell<Option<Rc<SearchWindow>>>,
+    bookmark_window: RefCell<Option<Rc<BookmarkWindow>>>,
     state: RefCell<State>,
 }
 
@@ -106,6 +151,10 @@ pub fn launch(initial: Option<PathBuf>) {
         None => (Settings::default(), None),
     };
     let win = settings.window.clone();
+    let (replacer, rule_errors) = Replacer::compile(&settings.replace_rules);
+
+    // 先换界面字体（Linux 上改 GTK 全局字体），再创建控件。
+    sysfont::apply_ui_font();
 
     // 构造时的尺寸按 DIP（随系统缩放放大），之后 get_size/set_size 用的是物理像素。
     // 设置里保存的是物理像素，所以首次运行用 DIP 默认值，之后一律用 set_size 恢复。
@@ -168,10 +217,15 @@ pub fn launch(initial: Option<PathBuf>) {
         settings_path,
         syncing_toc: Cell::new(false),
         wheel_remainder: Cell::new(0),
+        search_window: RefCell::new(None),
+        bookmark_window: RefCell::new(None),
         state: RefCell::new(State {
             settings,
             book: None,
             view: None,
+            replacer: Arc::new(replacer),
+            history: History::default(),
+            last_jump: None,
             load_generation: 0,
             last_turn: Instant::now(),
             dirty: false,
@@ -184,6 +238,7 @@ pub fn launch(initial: Option<PathBuf>) {
 
     reader.sync_view_menu();
     reader.apply_font();
+    reader.apply_ui_font();
     reader.bind_events();
     reader.set_status_ready();
 
@@ -198,6 +253,12 @@ pub fn launch(initial: Option<PathBuf>) {
         let msg = format!("设置文件读取失败，已改名为 .broken 并使用默认设置。\n{err}");
         reader.message(&msg, MessageDialogStyle::IconWarning);
     }
+    if !rule_errors.is_empty() {
+        let lines: Vec<String> = rule_errors.iter().map(|e| format!("第 {} 条：{}", e.index + 1, e.message)).collect();
+        let msg = format!("以下替换规则有错误，已跳过：\n{}", lines.join("\n"));
+        reader.message(&msg, MessageDialogStyle::IconWarning);
+    }
+    reader.update_nav_menu();
 
     let last = reader.state.borrow().settings.recent.first().cloned();
     if let Some(path) = initial.or(last.filter(|p| p.exists())) {
@@ -290,7 +351,7 @@ impl Reader {
             return; // 期间又打开了别的文件
         }
         let book = match result {
-            Ok(book) => Rc::new(book),
+            Ok(book) => Arc::new(book),
             Err(err) => {
                 if let LoadError::Io(e) = &err
                     && e.kind() == std::io::ErrorKind::NotFound
@@ -315,9 +376,13 @@ impl Reader {
             s.settings.push_recent(&path);
             s.book = Some(book.clone());
             s.view = None;
+            s.history.clear();
+            s.last_jump = None;
             saved.map_or(0, |o| book.clamp_offset(o))
         };
         self.refresh_recent_menu();
+        self.update_nav_menu();
+        self.notify_book_changed();
 
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
         self.frame.set_title(&format!("{name} - {APP_NAME}"));
@@ -345,7 +410,11 @@ impl Reader {
             s.book = None;
             s.view = None;
             s.load_generation += 1;
+            s.history.clear();
+            s.last_jump = None;
         }
+        self.update_nav_menu();
+        self.notify_book_changed();
         self.toc_labels.borrow_mut().clear();
         self.toc_list.set_item_count(0);
         self.toc_list.refresh(true, None);
@@ -364,7 +433,7 @@ impl Reader {
 
     // ------------------------------------------------------------------ 显示
 
-    fn book(&self) -> Option<Rc<Book>> {
+    fn book(&self) -> Option<Arc<Book>> {
         self.state.borrow().book.clone()
     }
 
@@ -373,11 +442,23 @@ impl Reader {
         RenderOptions { reflow: v.reflow, indent: v.indent, blank_line: v.blank_line }
     }
 
+    /// 当前书和排版条件，供子窗口在后台线程里排版、搜索。没有打开书时返回 `None`。
+    pub fn render_context(&self) -> Option<RenderContext> {
+        let opts = self.render_options();
+        let s = self.state.borrow();
+        Some(RenderContext { book: s.book.clone()?, opts, replacer: s.replacer.clone() })
+    }
+
+    pub fn search_window(&self) -> Option<Rc<SearchWindow>> {
+        self.search_window.borrow().clone()
+    }
+
     fn show_segment(&self, segment: usize, target: Target) {
         let started = Instant::now();
         let Some(book) = self.book() else { return };
         let Some(seg) = book.segments.get(segment) else { return };
-        let rendered = render(&book.text, seg.range.clone(), &book.headings_in(segment), self.render_options());
+        let replacer = self.state.borrow().replacer.clone();
+        let rendered = render(&book.text, seg.range.clone(), &book.headings_in(segment), self.render_options(), &replacer);
         let disp = match target {
             Target::Start => 0,
             Target::End => rendered.units,
@@ -401,6 +482,87 @@ impl Reader {
         }
         self.update_position();
         dlog!("show segment {segment} {target:?}: {units} 单位，用时 {:.1?}", started.elapsed());
+    }
+
+    /// 跳到原文偏移 `src`，记入前进后退历史。`highlight` 给出时，在跳到的位置附近选中这段文字。
+    pub fn jump(&self, src: usize, kind: JumpKind, highlight: Option<&str>) {
+        let Some(book) = self.book() else { return };
+        self.update_position();
+        {
+            let s = &mut *self.state.borrow_mut();
+            if let Some(view) = &s.view
+                && s.last_jump != Some(kind)
+            {
+                s.history.record(view.top_src);
+            }
+            s.last_jump = Some(kind);
+        }
+        let src = book.clamp_offset(src);
+        self.show_segment(book.segment_at(src), Target::Src(src));
+        if let Some(needle) = highlight {
+            self.highlight_near(src, needle);
+        }
+        self.update_nav_menu();
+        dlog!("jump {kind:?} to {src}");
+    }
+
+    /// 在显示文字里找离原文偏移 `src` 最近的 `needle`，滚到那一行并选中它。
+    fn highlight_near(&self, src: usize, needle: &str) {
+        let range = {
+            let s = self.state.borrow();
+            let Some(view) = &s.view else { return };
+            view.rendered.find_near(needle, view.rendered.to_disp(src))
+        };
+        if let Some(range) = range {
+            TextBox(&self.text).scroll_to(range.start as i64);
+            self.text.set_selection(range.start as i64, range.end as i64);
+            self.update_position();
+        }
+    }
+
+    fn go_back(&self) {
+        self.travel(true);
+    }
+
+    fn go_forward(&self) {
+        self.travel(false);
+    }
+
+    fn travel(&self, back: bool) {
+        let Some(book) = self.book() else { return };
+        self.update_position();
+        let target = {
+            let s = &mut *self.state.borrow_mut();
+            let Some(current) = s.view.as_ref().map(|v| v.top_src) else { return };
+            s.last_jump = None;
+            if back { s.history.back(current) } else { s.history.forward(current) }
+        };
+        match target {
+            Some(src) => self.show_segment(book.segment_at(src), Target::Src(src)),
+            None => self.flash(if back { "没有可以后退的位置" } else { "没有可以前进的位置" }),
+        }
+        self.update_nav_menu();
+    }
+
+    fn update_nav_menu(&self) {
+        let (back, forward) = {
+            let s = self.state.borrow();
+            (s.history.can_back(), s.history.can_forward())
+        };
+        self.menu_bar.enable_item(ids::BACK, back);
+        self.menu_bar.enable_item(ids::FORWARD, forward);
+    }
+
+    /// 换书或关书后通知子窗口。
+    fn notify_book_changed(&self) {
+        let search = self.search_window.borrow().clone();
+        if let Some(w) = search {
+            w.book_changed();
+        }
+        let bookmarks = self.bookmark_window.borrow().clone();
+        if let Some(w) = bookmarks {
+            w.refresh();
+        }
     }
 
     /// 用当前设置重排当前段，保持阅读位置。
@@ -456,16 +618,13 @@ impl Reader {
         }
         self.state.borrow_mut().font = font;
 
-        // 章节列表和状态栏也换成同一字体（保持系统字号）：系统界面字体在日文等区域设置下
-        // 会用日文字形显示简体字。
-        if !face.is_empty() {
-            for widget in [&self.toc_list as &dyn WxWidget, &self.status as &dyn WxWidget] {
-                let ui_size = widget.get_font().map_or(9, |f| f.get_point_size());
-                if let Some(ui_font) = Font::builder().with_face_name(&face).with_point_size(ui_size).build() {
-                    widget.set_font(&ui_font);
-                }
-            }
-        }
+    }
+
+    /// 章节列表和状态栏用界面字体（与正文字体无关）：系统界面字体在日文等区域设置下
+    /// 会用日文字形显示简体字。
+    fn apply_ui_font(&self) {
+        sysfont::set_ui_font(&self.toc_list);
+        sysfont::set_ui_font(&self.status);
     }
 
     /// 读取首个可见行，更新阅读位置、状态栏和章节列表。
@@ -523,7 +682,11 @@ impl Reader {
     fn turn(&self, forward: bool) {
         let (Some(book), Some(current)) = (self.book(), self.current_segment()) else { return };
         dlog!("turn forward={forward} from segment {current}");
-        self.state.borrow_mut().last_turn = Instant::now();
+        {
+            let mut s = self.state.borrow_mut();
+            s.last_turn = Instant::now();
+            s.last_jump = None;
+        }
         if forward && current + 1 < book.segments.len() {
             self.show_segment(current + 1, Target::Start);
         } else if !forward && current > 0 {
@@ -548,7 +711,7 @@ impl Reader {
     fn go_toc(&self, index: usize) {
         let Some(book) = self.book() else { return };
         let Some(entry) = book.toc.get(index) else { return };
-        self.show_segment(book.segment_at(entry.offset), Target::Src(entry.offset));
+        self.jump(entry.offset, JumpKind::Toc, None);
     }
 
     fn on_toc_selected(&self, index: i32) {
@@ -582,6 +745,7 @@ impl Reader {
         };
         let tb = TextBox(&self.text);
         dlog!("key {code} top={} bottom={} {}", tb.at_top(), tb.at_bottom(), tb.describe());
+        self.state.borrow_mut().last_jump = None;
         match how {
             Scroll::LineDown | Scroll::PageDown if tb.at_bottom() => self.turn_at_edge(true),
             Scroll::LineUp | Scroll::PageUp if tb.at_top() => self.turn_at_edge(false),
@@ -601,6 +765,7 @@ impl Reader {
         let tb = TextBox(&self.text);
         let at_edge = if forward { tb.at_bottom() } else { tb.at_top() };
         dlog!("wheel {rotation} at_edge={at_edge} {}", tb.describe());
+        self.state.borrow_mut().last_jump = None;
         if at_edge {
             self.wheel_remainder.set(0);
             self.turn_at_edge(forward);
@@ -662,13 +827,23 @@ impl Reader {
             ids::FONT_SMALLER => self.change_font_size(-1),
             ids::PREV => self.turn_to_chapter_start(false),
             ids::NEXT => self.turn_to_chapter_start(true),
-            ids::FIRST => self.go_segment(0),
+            ids::FIRST => {
+                if let Some(book) = self.book() {
+                    self.jump(book.segments[0].range.start, JumpKind::Other, None);
+                }
+            }
             ids::LAST => {
                 if let Some(book) = self.book() {
                     let last = book.segment_at(book.toc.last().map_or(0, |e| e.offset));
-                    self.go_segment(last);
+                    self.jump(book.segments[last].range.start, JumpKind::Other, None);
                 }
             }
+            ids::BACK => self.go_back(),
+            ids::FORWARD => self.go_forward(),
+            ids::BOOKMARK_ADD => self.add_bookmark_here(),
+            ids::BOOKMARK_LIST => self.show_bookmark_window(),
+            ids::SEARCH => self.show_search_window(),
+            ids::RULES => self.edit_replace_rules(),
             ids::LOCATE => {
                 self.set_toc_visible(true);
                 let current = self.state.borrow().view.as_ref().and_then(|v| v.toc_index);
@@ -696,6 +871,91 @@ impl Reader {
                 }
             }
         }
+    }
+
+    // ------------------------------------------------------------------ 子窗口、书签、替换规则
+
+    fn show_search_window(&self) {
+        let existing = self.search_window.borrow().clone();
+        let window = existing.unwrap_or_else(|| {
+            let w = SearchWindow::new(&self.frame);
+            *self.search_window.borrow_mut() = Some(w.clone());
+            w
+        });
+        // 当前有选中文字时，用它作为搜索内容。
+        let (from, to) = self.text.get_selection();
+        let selected = if to > from { self.text.get_string_selection() } else { String::new() };
+        window.present(selected.trim());
+    }
+
+    fn show_bookmark_window(&self) {
+        let existing = self.bookmark_window.borrow().clone();
+        let window = existing.unwrap_or_else(|| {
+            let w = BookmarkWindow::new(&self.frame);
+            *self.bookmark_window.borrow_mut() = Some(w.clone());
+            w
+        });
+        window.present();
+    }
+
+    /// 在当前首行添加书签。
+    pub fn add_bookmark_here(&self) {
+        self.update_position();
+        let added = {
+            let s = &mut *self.state.borrow_mut();
+            let (Some(book), Some(view)) = (&s.book, &s.view) else { return };
+            let chapter = view.toc_index.and_then(|i| book.toc.get(i)).map(|e| e.title.clone()).unwrap_or_default();
+            let top = TextBox(&self.text).top_position().max(0) as usize;
+            let excerpt = view.rendered.excerpt(top, 40);
+            let path = book.path.clone();
+            s.settings.add_bookmark(&path, Bookmark::new(view.top_src, chapter.clone(), excerpt));
+            s.dirty = true;
+            chapter
+        };
+        self.save_settings();
+        self.flash(&format!("已添加书签：{added}"));
+        let window = self.bookmark_window.borrow().clone();
+        if let Some(w) = window {
+            w.refresh();
+        }
+    }
+
+    /// 当前书的书签（按位置排序）。
+    pub fn bookmarks(&self) -> Vec<Bookmark> {
+        let s = self.state.borrow();
+        let Some(book) = &s.book else { return Vec::new() };
+        s.settings.bookmarks(&book.path).to_vec()
+    }
+
+    /// 修改当前书的书签列表并保存。`f` 返回 false 表示没有改动。
+    pub fn edit_bookmarks(&self, f: impl FnOnce(&mut Vec<Bookmark>) -> bool) {
+        let changed = {
+            let s = &mut *self.state.borrow_mut();
+            let Some(path) = s.book.as_ref().map(|b| b.path.clone()) else { return };
+            f(s.settings.bookmarks_mut(&path))
+        };
+        if changed {
+            self.save_settings();
+        }
+    }
+
+    pub fn replace_rules(&self) -> Vec<ReplaceRule> {
+        self.state.borrow().settings.replace_rules.clone()
+    }
+
+    fn edit_replace_rules(&self) {
+        let rules = self.replace_rules();
+        let Some(rules) = crate::rules_dialog::edit(&self.frame, rules) else { return };
+        let (replacer, errors) = Replacer::compile(&rules);
+        {
+            let mut s = self.state.borrow_mut();
+            s.settings.replace_rules = rules;
+            s.replacer = Arc::new(replacer);
+        }
+        self.save_settings();
+        self.rerender();
+        let enabled = self.state.borrow().settings.replace_rules.iter().filter(|r| r.enabled).count();
+        self.flash(&format!("替换规则已更新：启用 {enabled} 条，有错误 {} 条", errors.len()));
     }
 
     /// 菜单“上一章/下一章”：总是跳到相邻段的开头。
@@ -826,6 +1086,7 @@ impl Reader {
             chapter: view.toc_index.and_then(|i| book.toc.get(i)).map(|e| e.title.clone()).unwrap_or_default(),
             progress: book.progress(view.top_src),
             last_read: 0,
+            bookmarks: Vec::new(), // update_book 会保留已有书签
         };
         s.settings.update_book(progress);
     }
