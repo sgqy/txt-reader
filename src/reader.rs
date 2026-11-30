@@ -30,8 +30,10 @@ const DEFAULT_WIDTH_DIP: i32 = 1100;
 const DEFAULT_HEIGHT_DIP: i32 = 760;
 /// 阅读位置有变化时，至多隔这么久写一次设置文件。
 const AUTOSAVE: Duration = Duration::from_secs(10);
-/// 滚轮在段首/段尾翻到相邻段后，这段时间内不再翻，避免一甩滚轮跳过好几章。
-const WHEEL_TURN_COOLDOWN: Duration = Duration::from_millis(400);
+/// 滚动到头自动翻到相邻段后，这段时间内不再自动翻：
+/// 避免一甩滚轮或按住 PgDn 时连跳好几章；GTK 刚换完文字时版面还没算完、
+/// 滚动范围偏小，这段时间也让它算完，免得误判已到段尾。
+const TURN_COOLDOWN: Duration = Duration::from_millis(400);
 /// 状态栏临时消息的显示时长。
 const FLASH_TIME: Duration = Duration::from_secs(3);
 const HINT: &str = "用“文件 → 打开”（Ctrl+O），或把 txt 文件拖进窗口。";
@@ -527,6 +529,13 @@ impl Reader {
         }
     }
 
+    /// 滚动到头时的自动翻页，受 [`TURN_COOLDOWN`] 限制。
+    fn turn_at_edge(&self, forward: bool) {
+        if self.state.borrow().last_turn.elapsed() >= TURN_COOLDOWN {
+            self.turn(forward);
+        }
+    }
+
     fn go_segment(&self, segment: usize) {
         self.show_segment(segment, Target::Start);
         self.text.set_focus();
@@ -570,8 +579,8 @@ impl Reader {
         let tb = TextBox(&self.text);
         dlog!("key {code} top={} bottom={} {}", tb.at_top(), tb.at_bottom(), tb.describe());
         match how {
-            Scroll::LineDown | Scroll::PageDown if tb.at_bottom() => self.turn(true),
-            Scroll::LineUp | Scroll::PageUp if tb.at_top() => self.turn(false),
+            Scroll::LineDown | Scroll::PageDown if tb.at_bottom() => self.turn_at_edge(true),
+            Scroll::LineUp | Scroll::PageUp if tb.at_top() => self.turn_at_edge(false),
             _ => tb.scroll(how),
         }
         true
@@ -590,9 +599,7 @@ impl Reader {
         dlog!("wheel {rotation} at_edge={at_edge} {}", tb.describe());
         if at_edge {
             self.wheel_remainder.set(0);
-            if self.state.borrow().last_turn.elapsed() >= WHEEL_TURN_COOLDOWN {
-                self.turn(forward);
-            }
+            self.turn_at_edge(forward);
             return true;
         }
         // 高精度滚轮一次只给一格的几分之一，攒满一格再滚。
