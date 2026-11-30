@@ -1,4 +1,4 @@
-//! 把一段原文排成文本框里显示的文字。
+//! 把一段原文排成阅读区里显示的文字（折行见 [`crate::layout`]）。
 //!
 //! 两种模式：
 //! - 原样：只统一换行符（CRLF、CR → LF）并去掉 NUL；
@@ -6,7 +6,7 @@
 //!   去掉多余空行、行首行尾空白和零宽字符；分割线不缩进。
 //!
 //! 同时记录“显示位置 ↔ 原文字节偏移”的锚点，用来保存和恢复阅读位置。
-//! 显示位置以 UTF-16 码元计（Windows 文本框的位置单位，换行算 1）。
+//! 显示位置以 UTF-16 码元计（换行算 1）。
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -19,7 +19,7 @@ use crate::toc::is_blank;
 /// 章末标记：在一章最后一段之后提醒“这一章完了”。只用于显示。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ChapterEnd {
-    /// 空一行后画一条居中的浅色细线（由框线字符组成）。
+    /// 空一行后画一条居中的浅色细线。
     #[default]
     #[serde(rename = "line")]
     Line,
@@ -29,9 +29,6 @@ pub enum ChapterEnd {
     #[serde(rename = "none")]
     Off,
 }
-
-/// 细线的文字：框线字符在常见中文字体里首尾相接，看起来是一条连续的细线。
-pub const CHAPTER_END_LINE: &str = "────────────────";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderOptions {
@@ -64,8 +61,8 @@ pub struct Rendered {
     pub wrap_width: Option<usize>,
     /// 标题在显示文字中的范围（UTF-16 码元），供界面加粗。只有整理排版时才有。
     pub headings: Vec<Range<usize>>,
-    /// 章末细线的范围（UTF-16 码元），供界面设成浅色、居中。
-    pub end_marker: Option<Range<usize>>,
+    /// 章末细线所在行的起点（UTF-16 码元）：显示文字的最后一行，是空行，界面在这一行上画线。
+    pub end_marker: Option<usize>,
     anchors: Vec<Anchor>,
 }
 
@@ -77,9 +74,7 @@ impl Rendered {
             ChapterEnd::BlankLines => self.append("\n\n\n"),
             ChapterEnd::Line => {
                 self.append("\n\n");
-                let start = self.units;
-                self.append(CHAPTER_END_LINE);
-                self.end_marker = Some(start..self.units);
+                self.end_marker = Some(self.units);
             }
         }
     }
@@ -629,10 +624,10 @@ mod tests {
         assert_eq!(blank.end_marker, None);
         let mut line = base.clone();
         line.add_chapter_end(ChapterEnd::Line);
-        assert!(line.text.ends_with(&format!("。\n\n{CHAPTER_END_LINE}")));
+        assert_eq!(line.text, format!("{}\n\n", base.text));
         assert_eq!(line.units, line.text.encode_utf16().count());
-        let marker = line.end_marker.clone().unwrap();
-        assert_eq!(marker.len(), CHAPTER_END_LINE.chars().count());
+        // 细线画在最后一行（空行）上，复制文字时不会带出符号。
+        assert_eq!(line.end_marker, Some(line.units));
         // 标记部分映射回段尾。
         assert_eq!(line.to_src(line.units), text.len());
         assert_eq!(line.to_disp(text.len()), base.units);

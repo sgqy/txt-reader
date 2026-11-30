@@ -1,7 +1,7 @@
-//! 主窗口：标题栏、菜单栏、只读文本框、可隐藏的章节列表、状态栏。
+//! 主窗口：标题栏、菜单栏、阅读区、可隐藏的章节列表、状态栏。
 //!
-//! 文本框一次只显示一段（通常是一章）；滚到段尾继续向下（滚轮、PgDn、空格、↓）自动接下一段，
-//! 滚到段首继续向上接上一段的末尾。复杂功能以后做成子窗口，这里只负责阅读本身。
+//! 阅读区是自绘的连续视图（[`PageView`]）：全书上下相接，滚动条代表全书。
+//! 这里负责打开文件、菜单、章节列表、状态栏、前进后退和设置；复杂功能放在子窗口里。
 //!
 //! 状态放在 `RefCell` 里。wx 的不少调用会同步触发事件（例如选中列表项），
 //! 所以调用 wx 之前一律先结束对状态的借用。
@@ -13,37 +13,28 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reader_core::settings::{self, BookProgress, Settings};
-use reader_core::{
-    Book, Bookmark, EntryKind, History, LoadError, RenderOptions, Rendered, ReplaceRule, Replacer, TocEntry, render,
-};
+use reader_core::{Book, Bookmark, EntryKind, History, LoadError, RenderOptions, ReplaceRule, Replacer, TocEntry};
 use wxdragon::dnd::FileDropTarget;
 use wxdragon::prelude::*;
 use wxdragon::widgets::list_ctrl::{ListColumnFormat, ListItemState};
-use wxdragon::widgets::textctrl::TextAttr;
 
 use crate::bookmark_window::BookmarkWindow;
 use crate::debuglog::dlog;
 use crate::menu::{self, CHAPTER_ENDS, SPACINGS, ids};
+use crate::page_view::{Content, PageView};
 use crate::search_window::SearchWindow;
 use crate::sysfont;
-use crate::textbox::{Scroll, TextBox};
 
 const APP_NAME: &str = "TXT 阅读器";
-/// 轮询阅读位置（更新状态栏和章节列表）的间隔。
+/// 定时器间隔：清除状态栏临时消息、自动保存。
 const POLL_MS: i32 = 250;
 /// 首次运行时的窗口大小（DIP，按系统缩放放大）。
 const DEFAULT_WIDTH_DIP: i32 = 1100;
 const DEFAULT_HEIGHT_DIP: i32 = 760;
 /// 阅读位置有变化时，至多隔这么久写一次设置文件。
 const AUTOSAVE: Duration = Duration::from_secs(10);
-/// 滚动到头自动翻到相邻段后，这段时间内不再自动翻：
-/// 避免一甩滚轮或按住 PgDn 时连跳好几章；GTK 刚换完文字时版面还没算完、
-/// 滚动范围偏小，这段时间也让它算完，免得误判已到段尾。
-const TURN_COOLDOWN: Duration = Duration::from_millis(400);
 /// 状态栏临时消息的显示时长。
 const FLASH_TIME: Duration = Duration::from_secs(3);
-/// wxTEXT_ALIGNMENT_CENTRE。
-const TEXT_ALIGNMENT_CENTRE: i32 = 2;
 const HINT: &str = "用“文件 → 打开”（Ctrl+O），或把 txt 文件拖进窗口。";
 
 thread_local! {
@@ -56,14 +47,6 @@ pub fn with_reader<R>(f: impl FnOnce(&Reader) -> R) -> Option<R> {
     reader.map(|r| f(&r))
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Target {
-    Start,
-    End,
-    /// 原文字节偏移。
-    Src(usize),
-}
-
 /// 非模态子窗口按 Esc 时隐藏，并把焦点还给主窗口。返回是否处理了这个按键。
 /// Windows 上对话框自带这个行为，GTK 上没有，所以统一自己处理。
 pub fn hide_on_escape(dialog: &wxdragon::dialogs::Dialog, event: &WindowEventData) -> bool {
@@ -74,7 +57,7 @@ pub fn hide_on_escape(dialog: &wxdragon::dialogs::Dialog, event: &WindowEventDat
     dialog.show(false);
     with_reader(|r| {
         r.frame.raise();
-        r.text.set_focus();
+        r.page.focus();
     });
     true
 }
@@ -96,12 +79,11 @@ pub struct RenderContext {
     pub replacer: Arc<Replacer>,
 }
 
+/// 当前阅读位置。
 struct View {
-    segment: usize,
-    rendered: Rendered,
-    /// 首个可见行对应的原文偏移。
+    /// 视口首行对应的原文偏移。
     top_src: usize,
-    /// 首个可见行所在的目录条目；`None` 表示尚未计算。
+    /// 首行所在的目录条目；`None` 表示尚未计算。
     toc_index: Option<usize>,
 }
 
@@ -118,10 +100,9 @@ struct State {
     load_generation: u64,
     /// 每次按新规则重建目录加一；丢弃过期的重建结果。
     toc_generation: u64,
-    last_turn: Instant,
     dirty: bool,
     last_save: Instant,
-    font: Option<Font>,
+    font: Font,
     /// 状态栏临时消息的到期时间。
     flash_until: Option<Instant>,
 }
@@ -130,7 +111,7 @@ pub struct Reader {
     frame: Frame,
     splitter: SplitterWindow,
     toc_list: ListCtrl,
-    text: TextCtrl,
+    page: Rc<PageView>,
     status: StatusBar,
     menu_bar: MenuBar,
     timer: Timer<Frame>,
@@ -139,8 +120,6 @@ pub struct Reader {
     settings_path: Option<PathBuf>,
     /// 程序在同步列表选中项时置位，列表的选中事件据此忽略。
     syncing_toc: Cell<bool>,
-    /// 不足一格的滚轮量（高精度滚轮、触控板）。
-    wheel_remainder: Cell<i32>,
     /// 非模态子窗口，第一次打开时创建，关闭时只隐藏。
     search_window: RefCell<Option<Rc<SearchWindow>>>,
     bookmark_window: RefCell<Option<Rc<BookmarkWindow>>>,
@@ -196,16 +175,13 @@ pub fn launch(initial: Option<PathBuf>) {
         .build();
     toc_list.insert_column(0, "章节", ListColumnFormat::Left, win.toc_width);
 
-    let text = TextCtrl::builder(&splitter)
-        .with_style(TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly | TextCtrlStyle::Rich2 | TextCtrlStyle::NoHideSel)
-        .build();
-    TextBox(&text).disable_font_binding();
-    text.set_value(HINT);
+    let font = build_font(&settings.view.font_face, settings.view.font_size);
+    let page = PageView::new(&splitter, HINT, &font, settings.view.line_spacing);
 
     if win.toc_visible {
-        splitter.split_vertically(&toc_list, &text, win.toc_width);
+        splitter.split_vertically(&toc_list, &page.panel, win.toc_width);
     } else {
-        splitter.initialize(&text);
+        splitter.initialize(&page.panel);
         toc_list.show(false);
     }
 
@@ -214,13 +190,12 @@ pub fn launch(initial: Option<PathBuf>) {
         frame,
         splitter,
         toc_list,
-        text,
+        page,
         status,
         menu_bar,
         toc_labels: Rc::new(RefCell::new(Vec::new())),
         settings_path,
         syncing_toc: Cell::new(false),
-        wheel_remainder: Cell::new(0),
         search_window: RefCell::new(None),
         bookmark_window: RefCell::new(None),
         state: RefCell::new(State {
@@ -232,17 +207,15 @@ pub fn launch(initial: Option<PathBuf>) {
             last_jump: None,
             load_generation: 0,
             toc_generation: 0,
-            last_turn: Instant::now(),
             dirty: false,
             last_save: Instant::now(),
-            font: None,
+            font,
             flash_until: None,
         }),
     });
     READER.with(|r| *r.borrow_mut() = Some(reader.clone()));
 
     reader.sync_view_menu();
-    reader.apply_font();
     reader.apply_ui_font();
     reader.bind_events();
     reader.set_status_ready();
@@ -251,7 +224,7 @@ pub fn launch(initial: Option<PathBuf>) {
     if win.maximized {
         reader.frame.maximize(true);
     }
-    reader.text.set_focus();
+    reader.page.focus();
     reader.timer.start(POLL_MS, false);
 
     if let Some(err) = settings_error {
@@ -271,6 +244,20 @@ pub fn launch(initial: Option<PathBuf>) {
     }
 }
 
+/// 正文字体。设置里字体留空时，用按简体中文挑选的系统字体（只在 Linux 上有值）。
+fn build_font(face: &str, size: i32) -> Font {
+    let face = if face.is_empty() { sysfont::default_chinese_face().unwrap_or_default() } else { face.to_string() };
+    dlog!("font face={face:?} size={size}");
+    let mut builder = Font::builder().with_point_size(size);
+    if !face.is_empty() {
+        builder = builder.with_face_name(&face);
+    }
+    builder
+        .build()
+        .or_else(|| SystemSettings::get_font(SystemFont::DefaultGuiFont))
+        .expect("系统默认字体")
+}
+
 impl Reader {
     fn bind_events(&self) {
         self.frame.on_menu(|event| {
@@ -283,25 +270,8 @@ impl Reader {
         self.timer.on_tick(|_| {
             with_reader(|r| r.on_tick());
         });
-
-        // wxDragon 调用处理函数前会把事件设为“已跳过”（继续交给原生控件），
-        // 自己处理了的事件必须显式 skip(false)，否则 RichEdit 会再滚一次。
-        self.text.on_key_down(|event| {
-            let handled = match &event {
-                WindowEventData::Keyboard(key) => with_reader(|r| r.on_key(key)).unwrap_or(false),
-                _ => false,
-            };
-            event.skip(!handled);
-        });
-        self.text.on_mouse_wheel(|event| {
-            let handled = match &event {
-                WindowEventData::MouseButton(m) => {
-                    let (rotation, delta) = (m.event.get_wheel_rotation(), m.event.get_wheel_delta());
-                    with_reader(|r| r.on_wheel(rotation, delta)).unwrap_or(false)
-                }
-                _ => false,
-            };
-            event.skip(!handled);
+        self.page.set_on_moved(|| {
+            with_reader(|r| r.on_page_moved());
         });
 
         let labels = self.toc_labels.clone();
@@ -328,7 +298,7 @@ impl Reader {
             event.skip(true);
         });
 
-        accept_dropped_files(&self.text);
+        accept_dropped_files(&self.page.canvas());
         accept_dropped_files(&self.toc_list);
     }
 
@@ -394,8 +364,11 @@ impl Reader {
         }
         self.status.set_status_text(&info, 3);
 
-        self.show_segment(book.segment_at(offset), Target::Src(offset));
-        self.text.set_focus();
+        let started = Instant::now();
+        self.page.set_content(self.content(), offset);
+        dlog!("first screen in {:.1?}", started.elapsed());
+        self.update_position();
+        self.page.focus();
         self.save_settings();
         self.flash(&format!(
             "已打开：{} 个目录条目，{} 段，用时 {:.0?}",
@@ -420,7 +393,7 @@ impl Reader {
         self.toc_labels.borrow_mut().clear();
         self.toc_list.set_item_count(0);
         self.toc_list.refresh(true, None);
-        self.text.change_value(HINT);
+        self.page.set_content(None, 0);
         self.frame.set_title(APP_NAME);
         self.set_status_ready();
         self.save_settings();
@@ -469,7 +442,8 @@ impl Reader {
             top
         };
         self.set_toc_list(&book);
-        self.show_segment(book.segment_at(top), Target::Src(top));
+        self.page.set_content(self.content(), top);
+        self.update_position();
         // 分段变了，旧的搜索结果作废。
         let search = self.search_window.borrow().clone();
         if let Some(w) = search {
@@ -504,6 +478,18 @@ impl Reader {
         RenderOptions { reflow: v.reflow, indent: v.indent, blank_line: v.blank_line }
     }
 
+    /// 阅读区要显示的内容：当前书和排版条件。
+    fn content(&self) -> Option<Content> {
+        let opts = self.render_options();
+        let s = self.state.borrow();
+        Some(Content {
+            book: s.book.clone()?,
+            opts,
+            replacer: s.replacer.clone(),
+            chapter_end: s.settings.view.chapter_end,
+        })
+    }
+
     /// 当前书和排版条件，供子窗口在后台线程里排版、搜索。没有打开书时返回 `None`。
     pub fn render_context(&self) -> Option<RenderContext> {
         let opts = self.render_options();
@@ -513,40 +499,6 @@ impl Reader {
 
     pub fn search_window(&self) -> Option<Rc<SearchWindow>> {
         self.search_window.borrow().clone()
-    }
-
-    fn show_segment(&self, segment: usize, target: Target) {
-        let started = Instant::now();
-        let Some(book) = self.book() else { return };
-        let Some(seg) = book.segments.get(segment) else { return };
-        let replacer = self.state.borrow().replacer.clone();
-        let mut rendered = render(&book.text, seg.range.clone(), &book.headings_in(segment), self.render_options(), &replacer);
-        if book.ends_chapter(segment) {
-            rendered.add_chapter_end(self.state.borrow().settings.view.chapter_end);
-        }
-        let disp = match target {
-            Target::Start => 0,
-            Target::End => rendered.units,
-            Target::Src(o) => rendered.to_disp(o),
-        };
-
-        // 不要用 freeze()：RichEdit 在禁止重绘期间换掉文字后不会重算滚动条范围，
-        // 之后 GetScrollInfo 拿到的是上一段的值，到顶/到底判断就错了。
-        self.text.change_value(&rendered.text);
-        self.apply_text_style(&rendered);
-        TextBox(&self.text).scroll_to(disp as i64);
-        if matches!(target, Target::End) {
-            TextBox(&self.text).scroll(Scroll::Bottom);
-        }
-
-        let units = rendered.units;
-        {
-            let mut s = self.state.borrow_mut();
-            s.view = Some(View { segment, rendered, top_src: seg.range.start, toc_index: None });
-            s.dirty = true;
-        }
-        self.update_position();
-        dlog!("show segment {segment} {target:?}: {units} 单位，用时 {:.1?}", started.elapsed());
     }
 
     /// 跳到原文偏移 `src`，记入前进后退历史。`highlight` 给出时，在跳到的位置附近选中这段文字。
@@ -563,26 +515,13 @@ impl Reader {
             s.last_jump = Some(kind);
         }
         let src = book.clamp_offset(src);
-        self.show_segment(book.segment_at(src), Target::Src(src));
-        if let Some(needle) = highlight {
-            self.highlight_near(src, needle);
+        match highlight {
+            Some(needle) => self.page.highlight_near(src, needle),
+            None => self.page.show_src(src),
         }
+        self.update_position();
         self.update_nav_menu();
         dlog!("jump {kind:?} to {src}");
-    }
-
-    /// 在显示文字里找离原文偏移 `src` 最近的 `needle`，滚到那一行并选中它。
-    fn highlight_near(&self, src: usize, needle: &str) {
-        let range = {
-            let s = self.state.borrow();
-            let Some(view) = &s.view else { return };
-            view.rendered.find_near(needle, view.rendered.to_disp(src))
-        };
-        if let Some(range) = range {
-            TextBox(&self.text).scroll_to(range.start as i64);
-            self.text.set_selection(range.start as i64, range.end as i64);
-            self.update_position();
-        }
     }
 
     fn go_back(&self) {
@@ -594,7 +533,6 @@ impl Reader {
     }
 
     fn travel(&self, back: bool) {
-        let Some(book) = self.book() else { return };
         self.update_position();
         let target = {
             let s = &mut *self.state.borrow_mut();
@@ -603,7 +541,10 @@ impl Reader {
             if back { s.history.back(current) } else { s.history.forward(current) }
         };
         match target {
-            Some(src) => self.show_segment(book.segment_at(src), Target::Src(src)),
+            Some(src) => {
+                self.page.show_src(src);
+                self.update_position();
+            }
             None => self.flash(if back { "没有可以后退的位置" } else { "没有可以前进的位置" }),
         }
         self.update_nav_menu();
@@ -630,67 +571,23 @@ impl Reader {
         }
     }
 
-    /// 用当前设置重排当前段，保持阅读位置。
+    /// 排版条件变了（排版选项、替换规则、章末标记）：重新排版，保持阅读位置。
     fn rerender(&self) {
-        let current = self.state.borrow().view.as_ref().map(|v| (v.segment, v.top_src));
-        if let Some((segment, top)) = current {
-            self.show_segment(segment, Target::Src(top));
-        }
+        let Some(top) = self.state.borrow().view.as_ref().map(|v| v.top_src) else { return };
+        self.page.set_content(self.content(), top);
+        self.update_position();
     }
 
-    /// 正文统一字体和行距；标题加粗、放大两号。
-    fn apply_text_style(&self, rendered: &Rendered) {
-        let (spacing, font) = {
-            let s = self.state.borrow();
-            (s.settings.view.line_spacing, s.font.clone())
-        };
-        let mut attr = TextAttr::new();
-        attr.set_line_spacing(spacing);
-        if let Some(font) = &font {
-            attr.set_font(font);
-        }
-        self.text.set_style(0, rendered.units as i64, &attr);
-
-        if let Some(font) = &font
-            && !rendered.headings.is_empty()
-        {
-            let mut heading_font = font.to_owned();
-            heading_font.make_bold();
-            heading_font.set_point_size(font.get_point_size() + 2);
-            let mut heading = TextAttr::new();
-            heading.set_font(&heading_font);
-            for span in &rendered.headings {
-                self.text.set_style(span.start as i64, span.end as i64, &heading);
-            }
-        }
-
-        // 章末细线：浅灰、居中。
-        if let Some(span) = &rendered.end_marker {
-            let mut marker = TextAttr::new();
-            marker.set_text_colour(Colour::rgb(176, 176, 176));
-            marker.set_alignment(TEXT_ALIGNMENT_CENTRE);
-            self.text.set_style(span.start as i64, span.end as i64, &marker);
-        }
-    }
-
+    /// 按设置重建正文字体，交给阅读区重新折行。
     fn apply_font(&self) {
-        let (face, size) = {
+        let (face, size, spacing) = {
             let v = &self.state.borrow().settings.view;
-            (v.font_face.clone(), v.font_size)
+            (v.font_face.clone(), v.font_size, v.line_spacing)
         };
-        // 设置里留空时，用按简体中文挑选的系统字体（只在 Linux 上有值）。
-        let face = if face.is_empty() { sysfont::default_chinese_face().unwrap_or_default() } else { face };
-        dlog!("font face={face:?} size={size}");
-        let mut builder = Font::builder().with_point_size(size);
-        if !face.is_empty() {
-            builder = builder.with_face_name(&face);
-        }
-        let font = builder.build();
-        if let Some(font) = &font {
-            self.text.set_font(font);
-        }
+        let font = build_font(&face, size);
+        self.page.set_font(&font, spacing);
         self.state.borrow_mut().font = font;
-
+        self.update_position();
     }
 
     /// 章节列表和状态栏用界面字体（与正文字体无关）：系统界面字体在日文等区域设置下
@@ -700,14 +597,20 @@ impl Reader {
         sysfont::set_ui_font(&self.status);
     }
 
-    /// 读取首个可见行，更新阅读位置、状态栏和章节列表。
+    /// 用户在阅读区滚动了。
+    fn on_page_moved(&self) {
+        self.state.borrow_mut().last_jump = None;
+        self.update_position();
+    }
+
+    /// 读取首行位置，更新阅读进度、状态栏和章节列表。
     fn update_position(&self) {
-        let top = TextBox(&self.text).top_position().max(0) as usize;
+        let Some(top) = self.page.top_src() else { return };
         let (book, src, toc_index, toc_changed) = {
             let mut s = self.state.borrow_mut();
             let Some(book) = s.book.clone() else { return };
-            let Some(view) = s.view.as_mut() else { return };
-            let src = book.clamp_offset(view.rendered.to_src(top).max(book.segments[view.segment].range.start));
+            let src = book.clamp_offset(top);
+            let view = s.view.get_or_insert(View { top_src: src, toc_index: None });
             if view.toc_index.is_some() && src == view.top_src {
                 return;
             }
@@ -747,40 +650,6 @@ impl Reader {
 
     // ------------------------------------------------------------------ 导航
 
-    fn current_segment(&self) -> Option<usize> {
-        self.state.borrow().view.as_ref().map(|v| v.segment)
-    }
-
-    /// 翻到相邻段：向后从段首开始，向前从段尾开始。
-    fn turn(&self, forward: bool) {
-        let (Some(book), Some(current)) = (self.book(), self.current_segment()) else { return };
-        dlog!("turn forward={forward} from segment {current}");
-        {
-            let mut s = self.state.borrow_mut();
-            s.last_turn = Instant::now();
-            s.last_jump = None;
-        }
-        if forward && current + 1 < book.segments.len() {
-            self.show_segment(current + 1, Target::Start);
-        } else if !forward && current > 0 {
-            self.show_segment(current - 1, Target::End);
-        } else {
-            self.flash(if forward { "已经是最后一章" } else { "已经是开头" });
-        }
-    }
-
-    /// 滚动到头时的自动翻页，受 [`TURN_COOLDOWN`] 限制。
-    fn turn_at_edge(&self, forward: bool) {
-        if self.state.borrow().last_turn.elapsed() >= TURN_COOLDOWN {
-            self.turn(forward);
-        }
-    }
-
-    fn go_segment(&self, segment: usize) {
-        self.show_segment(segment, Target::Start);
-        self.text.set_focus();
-    }
-
     fn go_toc(&self, index: usize) {
         let Some(book) = self.book() else { return };
         let Some(entry) = book.toc.get(index) else { return };
@@ -798,58 +667,17 @@ impl Reader {
         }
     }
 
-    /// 文本框按键：上下翻页键只滚动视图（不移动插入点），到头时接到相邻段。
-    fn on_key(&self, key: &wxdragon::event::KeyboardEvent) -> bool {
-        let data = &key.event;
-        if data.control_down() || data.alt_down() || self.book().is_none() {
-            return false;
+    /// 菜单“上一章/下一章”：跳到相邻一章的开头。
+    fn turn_to_chapter_start(&self, forward: bool) {
+        if self.book().is_none() {
+            return;
         }
-        let Some(code) = key.get_key_code() else { return false };
-        let how = match code {
-            WXK_DOWN | WXK_NUMPAD_DOWN => Scroll::LineDown,
-            WXK_UP | WXK_NUMPAD_UP => Scroll::LineUp,
-            WXK_PAGEDOWN | WXK_NUMPAD_PAGEDOWN => Scroll::PageDown,
-            WXK_PAGEUP | WXK_NUMPAD_PAGEUP => Scroll::PageUp,
-            WXK_SPACE if data.shift_down() => Scroll::PageUp,
-            WXK_SPACE => Scroll::PageDown,
-            WXK_HOME | WXK_NUMPAD_HOME => Scroll::Top,
-            WXK_END | WXK_NUMPAD_END => Scroll::Bottom,
-            _ => return false,
-        };
-        let tb = TextBox(&self.text);
-        dlog!("key {code} top={} bottom={} {}", tb.at_top(), tb.at_bottom(), tb.describe());
         self.state.borrow_mut().last_jump = None;
-        match how {
-            Scroll::LineDown | Scroll::PageDown if tb.at_bottom() => self.turn_at_edge(true),
-            Scroll::LineUp | Scroll::PageUp if tb.at_top() => self.turn_at_edge(false),
-            _ => tb.scroll(how),
+        if self.page.go_chapter(forward) {
+            self.update_position();
+        } else {
+            self.flash(if forward { "已经是最后一章" } else { "已经是第一章" });
         }
-        true
-    }
-
-    /// 滚轮：自己滚动，到头后继续滚就接到相邻段。返回 true 表示已处理（不再交给文本框）。
-    ///
-    /// 不交给 RichEdit 处理：它的平滑滚动有动画，翻页时还没播完的滚动量会带到新的一章上。
-    fn on_wheel(&self, rotation: i32, delta: i32) -> bool {
-        if rotation == 0 || self.book().is_none() {
-            return false;
-        }
-        let forward = rotation < 0;
-        let tb = TextBox(&self.text);
-        let at_edge = if forward { tb.at_bottom() } else { tb.at_top() };
-        dlog!("wheel {rotation} at_edge={at_edge} {}", tb.describe());
-        self.state.borrow_mut().last_jump = None;
-        if at_edge {
-            self.wheel_remainder.set(0);
-            self.turn_at_edge(forward);
-            return true;
-        }
-        // 高精度滚轮一次只给一格的几分之一，攒满一格再滚。
-        let delta = if delta > 0 { delta } else { 120 };
-        let total = self.wheel_remainder.get() - rotation;
-        self.wheel_remainder.set(total % delta);
-        tb.scroll_wheel_notches(total / delta);
-        true
     }
 
     fn on_tick(&self) {
@@ -864,7 +692,6 @@ impl Reader {
         if flash_expired {
             self.show_chapter_title();
         }
-        self.update_position();
         let due = {
             let s = self.state.borrow();
             s.dirty && s.last_save.elapsed() >= AUTOSAVE
@@ -951,7 +778,7 @@ impl Reader {
             id => {
                 if let Some(&(_, spacing)) = SPACINGS.iter().find(|(sid, _)| *sid == id) {
                     self.state.borrow_mut().settings.view.line_spacing = spacing;
-                    self.rerender();
+                    self.apply_font();
                 } else if let Some(&(_, end)) = CHAPTER_ENDS.iter().find(|(eid, _)| *eid == id) {
                     self.state.borrow_mut().settings.view.chapter_end = end;
                     self.rerender();
@@ -970,8 +797,7 @@ impl Reader {
             w
         });
         // 当前有选中文字时，用它作为搜索内容。
-        let (from, to) = self.text.get_selection();
-        let selected = if to > from { self.text.get_string_selection() } else { String::new() };
+        let selected = self.page.selected_text();
         window.present(selected.trim());
     }
 
@@ -988,12 +814,11 @@ impl Reader {
     /// 在当前首行添加书签。
     pub fn add_bookmark_here(&self) {
         self.update_position();
+        let excerpt = self.page.excerpt(40);
         let added = {
             let s = &mut *self.state.borrow_mut();
             let (Some(book), Some(view)) = (&s.book, &s.view) else { return };
             let chapter = view.toc_index.and_then(|i| book.toc.get(i)).map(|e| e.title.clone()).unwrap_or_default();
-            let top = TextBox(&self.text).top_position().max(0) as usize;
-            let excerpt = view.rendered.excerpt(top, 40);
             let path = book.path.clone();
             s.settings.add_bookmark(&path, Bookmark::new(view.top_src, chapter.clone(), excerpt));
             s.dirty = true;
@@ -1045,17 +870,6 @@ impl Reader {
         self.flash(&format!("替换规则已更新：启用 {enabled} 条，有错误 {} 条", errors.len()));
     }
 
-    /// 菜单“上一章/下一章”：总是跳到相邻段的开头。
-    fn turn_to_chapter_start(&self, forward: bool) {
-        let (Some(book), Some(current)) = (self.book(), self.current_segment()) else { return };
-        let target = if forward { current + 1 } else { current.wrapping_sub(1) };
-        if target < book.segments.len() {
-            self.go_segment(target);
-        } else {
-            self.flash(if forward { "已经是最后一章" } else { "已经是开头" });
-        }
-    }
-
     fn set_toc_visible(&self, visible: bool) {
         let currently = self.state.borrow().settings.window.toc_visible;
         self.menu_bar.check_item(ids::TOGGLE_TOC, visible);
@@ -1065,7 +879,7 @@ impl Reader {
         if visible {
             let width = self.state.borrow().settings.window.toc_width;
             self.toc_list.show(true);
-            self.splitter.split_vertically(&self.toc_list, &self.text, width);
+            self.splitter.split_vertically(&self.toc_list, &self.page.panel, width);
             let current = self.state.borrow().view.as_ref().and_then(|v| v.toc_index);
             if let Some(i) = current {
                 self.sync_toc(i);
@@ -1074,7 +888,7 @@ impl Reader {
             let width = self.splitter.sash_position();
             self.splitter.unsplit(Some(&self.toc_list));
             self.state.borrow_mut().settings.window.toc_width = width;
-            self.text.set_focus();
+            self.page.focus();
         }
         self.state.borrow_mut().settings.window.toc_visible = visible;
         self.save_settings();
@@ -1128,9 +942,7 @@ impl Reader {
     fn choose_font(&self) {
         let current = self.state.borrow().font.clone();
         let mut data = FontData::new();
-        if let Some(font) = &current {
-            data.set_initial_font(font);
-        }
+        data.set_initial_font(&current);
         let dialog = FontDialog::builder(&self.frame).with_title("正文字体").with_font_data(&data).build();
         if dialog.show_modal() != ID_OK {
             return;
@@ -1142,7 +954,6 @@ impl Reader {
             v.font_size = font.get_point_size().clamp(6, 72);
         }
         self.apply_font();
-        self.rerender();
         self.save_settings();
     }
 
@@ -1152,7 +963,6 @@ impl Reader {
             v.font_size = (v.font_size + delta).clamp(6, 72);
         }
         self.apply_font();
-        self.rerender();
         let size = self.state.borrow().settings.view.font_size;
         self.flash(&format!("字号 {size}"));
     }

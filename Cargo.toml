@@ -28,9 +28,6 @@ path = "src/main.rs"
 reader-core = { path = "core" }
 wxdragon = { version = "0.9.25", default-features = false, features = ["wx-asserts"] }
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
-
 [build-dependencies]
 embed-manifest = "1.5"
 

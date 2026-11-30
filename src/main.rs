@@ -1,6 +1,6 @@
 //! 超长 txt 小说阅读器。
 //!
-//! 主窗口只有标题栏、菜单栏、只读文本框、可隐藏的章节列表和状态栏；
+//! 主窗口只有标题栏、菜单栏、阅读区、可隐藏的章节列表和状态栏；
 //! 文本加载、章节识别、排版在 `reader-core` 里，与界面无关。
 //! 设置和阅读进度保存在 exe 同目录的 `txt-reader.toml`。
 //!
@@ -11,12 +11,12 @@
 mod bookmark_window;
 mod debuglog;
 mod menu;
+mod page_view;
 mod reader;
 mod replace_rules_dialog;
 mod rule_list;
 mod search_window;
 mod sysfont;
-mod textbox;
 mod toc_rules_dialog;
 
 fn main() {
