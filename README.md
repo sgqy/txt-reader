@@ -161,6 +161,15 @@ Windows 上还处理了几处 RichEdit 的行为：
 
 wxDragon 在调用事件处理函数前，会把事件设为“继续交给原生控件”。自己处理完的事件必须调用 `skip(false)`。
 
+### 中文字形
+
+汉字由中日韩共用，同一个字在各地字体里的写法不同，例如“令”“骨”“户”。系统没给出语言时，字体回退常落到日文字体上，简体字就显示成日文字形。两个平台的处理：
+
+- Windows：默认字体是微软雅黑，并关掉 RichEdit 的自动字体绑定（见上一节）。
+- Linux：设置里字体留空时，[src/sysfont.rs](src/sysfont.rs) 向 fontconfig 查询简体中文（`lang=zh-cn`）用的无衬线字体，确认它能显示汉字后作为默认字体，用于正文、章节列表和状态栏。
+
+在 `C.UTF-8` 区域设置、装了 Noto Sans CJK 的系统上实测：不处理时，渲染结果与指定 Noto Sans CJK JP 逐像素相同；设置 `PANGO_LANGUAGE=zh-cn` 也没有效果。处理后用的是 Noto Sans CJK SC。
+
 ### 调试日志
 
 界面程序没有控制台。排查翻页、滚动问题时，设置环境变量 `TXT_READER_LOG` 指向一个文件，程序会把每次翻页、按键和滚轮的判断依据写进去：
@@ -181,13 +190,15 @@ gh workflow run release.yml
 
 流程构建 Windows x64 和 Linux x64 两个版本，以 `v<版本号>` 为 tag 发布，标记为最新版，不写说明。同一个版本号再发一次，会先删掉旧的 release 和 tag 再重建。所以发新版前要先改版本号。
 
-缓存用 Swatinem/rust-cache。wxWidgets 的源码和编译结果放在 `.wx` 目录，作为额外目录一起缓存，命中缓存时不用重新编译 wxWidgets。
+Linux 版固定在 `ubuntu-24.04` 上构建。Linux 程序只能在 glibc 不低于构建机的系统上运行，24.04 的 glibc 是 2.39，所以发布版能在 Ubuntu 24.04、Debian 13 及更新的系统上运行。`ubuntu-latest` 已是 26.04，要求 glibc 2.43。
+
+缓存用 Swatinem/rust-cache，按运行器镜像区分。wxWidgets 的源码和编译结果放在 `.wx` 目录，作为额外目录一起缓存，命中缓存时不用重新编译 wxWidgets。
 
 ## 目录结构
 
 | 路径 | 内容 |
 |---|---|
-| `src/` | 界面：主窗口 `reader.rs`、菜单 `menu.rs`、原生文本框滚动控制 `textbox.rs`、调试日志 `debuglog.rs` |
+| `src/` | 界面：主窗口 `reader.rs`、菜单 `menu.rs`、原生文本框滚动控制 `textbox.rs`、默认中文字体 `sysfont.rs`、调试日志 `debuglog.rs` |
 | `core/` | 与界面无关的部分：解码、章节识别、分段、排版、设置读写，可以单独测试。`examples/inspect.rs` 查看识别结果 |
 | `tools/gen-novel/` | 测试小说生成器 |
 | `.github/workflows/release.yml` | 发布流程 |
@@ -198,4 +209,5 @@ gh workflow run release.yml
 - 整个文件读进内存。1 GB 的 txt 要占用约 1 GB 内存。
 - 滚动查询和控制直接调用原生控件，目前只实现了 Windows 和 Linux（GTK）。在其他平台上编译会直接报错。
 - Linux 上“行距”设置不生效：wxGTK 的文本框不支持按段设置行距。
+- Linux 上菜单栏仍用系统界面字体，系统没给出语言时，其中的简体字是日文字形。
 - 文件打开后被修改，保存的阅读位置可能偏移。程序会把位置收拢到合法的字符边界，但不会自动校正到原来的段落。

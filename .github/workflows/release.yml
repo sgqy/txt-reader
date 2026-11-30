@@ -17,7 +17,9 @@ jobs:
         include:
           - os: windows-latest
             asset: txt-reader-windows-x64.exe
-          - os: ubuntu-latest
+          # 固定较旧的 Ubuntu：二进制只能在 glibc 不低于构建机的系统上运行。
+          # 24.04 的 glibc 是 2.39（ubuntu-latest 已是 26.04，要求 2.43）。
+          - os: ubuntu-24.04
             asset: txt-reader-linux-x64.tar.gz
     runs-on: ${{ matrix.os }}
     env:
@@ -36,6 +38,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          # 缓存按运行器镜像区分：换镜像后不能沿用旧系统上编译的 wxWidgets。
+          key: ${{ matrix.os }}
           cache-directories: ${{ github.workspace }}/.wx
 
       - run: cargo build --release -p txt-reader

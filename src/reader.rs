@@ -20,6 +20,7 @@ use wxdragon::widgets::textctrl::TextAttr;
 
 use crate::debuglog::dlog;
 use crate::menu::{self, SPACINGS, ids};
+use crate::sysfont;
 use crate::textbox::{Scroll, TextBox};
 
 const APP_NAME: &str = "TXT 阅读器";
@@ -442,6 +443,9 @@ impl Reader {
             let v = &self.state.borrow().settings.view;
             (v.font_face.clone(), v.font_size)
         };
+        // 设置里留空时，用按简体中文挑选的系统字体（只在 Linux 上有值）。
+        let face = if face.is_empty() { sysfont::default_chinese_face().unwrap_or_default() } else { face };
+        dlog!("font face={face:?} size={size}");
         let mut builder = Font::builder().with_point_size(size);
         if !face.is_empty() {
             builder = builder.with_face_name(&face);

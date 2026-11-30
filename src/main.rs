@@ -11,6 +11,7 @@
 mod debuglog;
 mod menu;
 mod reader;
+mod sysfont;
 mod textbox;
 
 fn main() {
