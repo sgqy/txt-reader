@@ -1,0 +1,32 @@
+[package]
+name = "txt-reader"
+version = "0.1.0"
+edition = "2024"
+description = "超长 txt 小说阅读器（wxWidgets 原生界面）"
+publish = false
+
+[[bin]]
+name = "txt-reader"
+path = "src/main.rs"
+
+[dependencies]
+reader-core = { path = "core" }
+wxdragon = { version = "0.9.25", default-features = false, features = ["wx-asserts"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+embed-manifest = "1.5"
+
+[workspace]
+members = [".", "core", "tools/gen-novel"]
+resolver = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# 依赖在 debug 构建里也开优化：50MB 文本的正则扫描和解码在未优化时太慢。
+[profile.dev.package."*"]
+opt-level = 2

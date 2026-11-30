@@ -1,0 +1,183 @@
+# TXT 阅读器
+
+打开几十 MB 以上 txt 小说的桌面阅读器。用 Rust 编写，界面是 wxWidgets 原生控件，外观跟随 Windows 系统风格。
+
+主窗口只有标题栏、菜单栏、只读文本框、可隐藏的章节列表和状态栏。以后的复杂功能（搜索、书签、设置面板等）放进子窗口。
+
+![打开 50 MB 测试小说](docs/screenshot.png)
+
+## 构建
+
+需要 Rust 1.88 以上（用到了 edition 2024 和 let 链）。Windows 上还要 Visual Studio 的 C++ 工具。
+
+wxdragon（Rust 的 wxWidgets 绑定）在首次构建时下载 wxWidgets 源码，用 CMake 和 Ninja 编译，再用 bindgen 生成 FFI。这三样要能找到：
+
+| 变量 | 作用 |
+|---|---|
+| `CMAKE` | `cmake` 可执行文件 |
+| `CMAKE_PROGRAM_PATH` | Ninja 所在目录 |
+| `LIBCLANG_PATH` | `libclang.dll` 或 `libclang.so` 所在目录 |
+
+PATH 上已经有 CMake、Ninja 和 libclang 时，什么都不用设。否则把 [.cargo/config.example.toml](.cargo/config.example.toml) 复制成 `.cargo/config.toml`，按本机路径修改。这个文件不进版本库。示例里的写法借用 Visual Studio 自带的 CMake 和 Ninja，libclang 用 uv 装到用户目录，不需要管理员权限：
+
+```powershell
+uv pip install --target $env:LOCALAPPDATA\libclang libclang
+```
+
+Linux 上先装依赖（Ubuntu）：
+
+```sh
+sudo apt-get install cmake ninja-build libclang-dev pkg-config libgtk-3-dev libpng-dev libjpeg-dev libgl1-mesa-dev libglu1-mesa-dev libxkbcommon-dev libexpat1-dev libtiff-dev
+```
+
+构建和运行：
+
+```powershell
+cargo run --release -p txt-reader -- testdata\novel-50mb.txt
+```
+
+第一次构建要编译 wxWidgets，debug 和 release 各要十几分钟，之后是增量构建。
+
+## 测试数据
+
+`tools/gen-novel` 生成格式混乱的中文假小说，默认 50 MiB，写到 `testdata/`：
+
+```powershell
+cargo run --release -p gen-novel
+```
+
+可选参数：`--size-mb <大小>`、`--seed <种子>`、`--out <路径>`。同一个种子生成的文件完全相同。
+
+生成的文件模拟由多个来源拼接的盗版 txt，每隔几十到几百章换一种排版：
+
+- 章节标题：独占一行、接在上一段句末、后面直接接正文、被分割线夹住、卷名和章名同一行。
+- 章号：中文数字、半角和全角阿拉伯数字、数字两侧带空格、补零。
+- 标题输入错误：“弟”代“第”、“张”代“章”、“白”代“百”，以及章号重复和跳号。
+- 段落：全角缩进、空格缩进、Tab、无缩进混用；段间空行有无；按固定字数硬截断。
+- 字符：半角全角标点混用、全角数字、的地得等错别字、重复标点、零宽空格、不间断空格、行尾空白、CRLF 与 LF 混用。
+- 其他：分割线、作者的话、“本章完”、重复粘贴的段落，以及“第三回合，……”这类像标题的正文句子。
+
+同时生成 `novel-50mb.truth.tsv`，逐行记录每个真实标题的字节偏移和原文。`core/tests/testdata_novel.rs` 用它检查章节识别：
+
+```powershell
+cargo test -p reader-core --release -- --nocapture
+```
+
+当前结果：3773 个标题全部识别，误识别 0 个，67 个带错字的标题全部识别。读文件、解码加建目录约 120 ms。
+
+用 `inspect` 示例可以查看任意 txt 的识别结果，包括编码、每段的起止偏移、所属目录条目和识别出的硬截断宽度：
+
+```powershell
+cargo run --release -p reader-core --example inspect -- testdata\novel-50mb.txt 0 20
+```
+
+## 使用
+
+打开文件有三种方式：菜单“文件 → 打开”（Ctrl+O）、把 txt 拖进窗口、命令行参数。启动时自动打开上次读的书，并回到上次的位置。
+
+文本框里的按键：
+
+| 按键 | 作用 |
+|---|---|
+| ↓、↑ | 滚动一行 |
+| PgDn、空格 | 向下翻一页 |
+| PgUp、Shift+空格 | 向上翻一页 |
+| Home、End | 本章开头、结尾 |
+| Ctrl+PgDn、Ctrl+PgUp | 下一章、上一章 |
+| Ctrl+L | 在章节列表中定位当前章 |
+| F9 | 显示或隐藏章节列表 |
+| Ctrl+R | 整理排版开关 |
+| Ctrl+=、Ctrl+- | 放大、缩小字号 |
+
+在章尾继续向下翻（滚轮、PgDn、空格、↓），会接到下一章开头。在章首继续向上翻，会接到上一章结尾。
+
+“视图 → 整理排版”打开时（默认打开），显示前会做这些处理，不改动原文件：
+
+- 章节标题单独成行，和同一行的正文分开。
+- 识别硬截断宽度，把截断的行接回原段落。
+- 段首统一缩进两个全角空格，去掉多余空行、行首行尾空白和零宽字符。
+
+关掉后按原样显示，只统一换行符。
+
+## 数据文件
+
+设置和阅读进度保存在 exe 同目录、与 exe 同名的 `.toml` 文件里，例如 `txt-reader.toml`。用 TOML 是因为字体、窗口大小这类设置可以直接手改。
+
+文件内容分四部分：
+
+- `[window]`：窗口位置和大小、是否最大化、章节列表是否显示及宽度。
+- `[view]`：字体、字号、行距（10 为单倍，15 为 1.5 倍）、排版选项。
+- `recent`：最近打开的 10 个文件。
+- `[[books]]`：每本书的阅读位置（解码后文本的字节偏移），最多保留 200 本。
+
+写入时先写临时文件再改名，写到一半退出也不会留下坏文件。文件损坏时，程序把它改名为 `.toml.broken` 留存，然后用默认设置启动。
+
+## 设计
+
+### 只显示一段
+
+文本框一次只装一段文字，通常是一章。界面的响应速度只取决于单段长度，与文件大小无关。
+
+用 50 MiB 测试小说、release 构建实测：
+
+| 项目 | 结果 |
+|---|---|
+| 从启动到显示正文 | 约 0.5 s，其中读文件和建目录 139 ms |
+| 切换一章 | 10～43 ms |
+| 内存 | 工作集 79 MB，专用 60 MB |
+
+段的划分规则：
+
+- 每个目录条目从自己的位置开始一段。
+- 不到 300 字节的条目（例如单独一行的卷名）和下一条合成一段。
+- 超过 256 KiB 的段在换行处切开。没有识别出任何标题的文件，也按这个长度切成“第 N 部分”。
+
+### 章节识别
+
+只识别“第…章/回/节/卷/部/集/篇”和少数固定标题（序章、楔子、番外、后记等）。候选标题按位置分强弱：
+
+- 强候选：在行首，没有错字。
+- 弱候选：接在上一段句末之后，或带“弟/张/白”错字。
+
+弱候选只有章号和前一章或后一章衔接上时才收录。强候选只剔除孤立的离群值，例如第 1200 章附近出现的“第三回”。标题里出现句号、引号或句中感叹号时，按正文处理。
+
+### 位置
+
+阅读位置统一用解码后文本的 UTF-8 字节偏移，排版前后都不变。排版时记录“显示位置 ↔ 原文偏移”的锚点，切换排版选项、改字号后都能回到同一行。
+
+### 编码
+
+依次检查 BOM、无 BOM 的 UTF-16、UTF-8，最后用 chardetng 猜测 GBK、Big5 等旧编码。UTF-8 文件只有结尾截断或个别坏字节时，仍按 UTF-8 打开，坏字节显示为 �。
+
+### 文本框
+
+文本框是 wxWidgets 的 `wxTextCtrl`，在 Windows 上就是系统的 RichEdit 控件。为了让它适合阅读，[src/textbox.rs](src/textbox.rs) 直接给它发 Win32 消息，处理了几处 RichEdit 的行为：
+
+- 关掉自动字体绑定。开着时，RichEdit 按系统区域设置给汉字另选字体，日文系统上同一段文字会混用两种字形。
+- 判断“滚到底”前先看滚动条是否已禁用。内容不足一屏时 RichEdit 只把滚动条变灰，不更新范围，读到的是上一章的旧值。
+- 滚轮和翻页键由程序自己滚动，不交给 RichEdit。RichEdit 的平滑滚动有动画，翻到下一章时没播完的滚动量会带过去。
+
+wxDragon 在调用事件处理函数前，会把事件设为“继续交给原生控件”。自己处理完的事件必须调用 `skip(false)`。
+
+### 调试日志
+
+界面程序没有控制台。排查翻页、滚动问题时，设置环境变量 `TXT_READER_LOG` 指向一个文件，程序会把每次翻页、按键和滚轮的判断依据写进去：
+
+```powershell
+$env:TXT_READER_LOG = "$env:TEMP\txt-reader.log"; cargo run --release -p txt-reader
+```
+
+## 目录结构
+
+| 路径 | 内容 |
+|---|---|
+| `src/` | 界面：主窗口 `reader.rs`、菜单 `menu.rs`、RichEdit 滚动控制 `textbox.rs`、调试日志 `debuglog.rs` |
+| `core/` | 与界面无关的部分：解码、章节识别、分段、排版、设置读写，可以单独测试。`examples/inspect.rs` 查看识别结果 |
+| `tools/gen-novel/` | 测试小说生成器 |
+| `testdata/` | 生成的测试数据，不进版本库 |
+
+## 已知限制
+
+- 整个文件读进内存。1 GB 的 txt 要占用约 1 GB 内存。
+- 滚动查询和控制直接调用 Win32 的 RichEdit 消息，目前只支持 Windows。
+- 文件打开后被修改，保存的阅读位置可能偏移。程序会把位置收拢到合法的字符边界，但不会自动校正到原来的段落。

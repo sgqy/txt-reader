@@ -1,0 +1,13 @@
+# 本机构建环境示例。复制为同目录的 config.toml（已在 .gitignore 中）后按实际路径修改。
+#
+# wxdragon-sys 用 CMake + Ninja 从源码编译 wxWidgets，用 bindgen（需要 libclang）生成 FFI。
+# 这三样在 PATH 上能找到时，不需要这个文件。下面是 Windows 上借用 Visual Studio 自带
+# CMake / Ninja、用 PyPI libclang 包的写法：
+#   uv pip install --target %LOCALAPPDATA%\libclang libclang
+#
+# CMAKE 由 cmake crate 读取；CMAKE_PROGRAM_PATH 供 CMake 的 find_program 查找 ninja；
+# LIBCLANG_PATH 供 bindgen 加载 libclang.dll。环境变量里已有同名变量时，以环境变量为准。
+[env]
+CMAKE = 'C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+CMAKE_PROGRAM_PATH = 'C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+LIBCLANG_PATH = 'C:\path\to\libclang\clang\native'
