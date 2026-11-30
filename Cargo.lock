@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "gen-novel"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "getrandom"
@@ -833,7 +833,7 @@ checksum = "ebe3170012078772481d436f07d89252ed3334a1173de1ea99247459a2931313"
 
 [[package]]
 name = "reader-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chardetng",
  "encoding_rs",
@@ -1274,7 +1274,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "txt-reader"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "embed-manifest",
  "reader-core",
