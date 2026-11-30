@@ -13,7 +13,7 @@ fn main() {
     let first: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let count: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(10);
 
-    let book = Book::open(path.as_ref()).unwrap_or_else(|e| {
+    let book = Book::open(path.as_ref(), &Default::default()).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });

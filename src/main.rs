@@ -12,10 +12,12 @@ mod bookmark_window;
 mod debuglog;
 mod menu;
 mod reader;
-mod rules_dialog;
+mod replace_rules_dialog;
+mod rule_list;
 mod search_window;
 mod sysfont;
 mod textbox;
+mod toc_rules_dialog;
 
 fn main() {
     let initial = std::env::args_os().nth(1).map(std::path::PathBuf::from);

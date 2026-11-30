@@ -23,7 +23,7 @@ use wxdragon::widgets::textctrl::TextAttr;
 
 use crate::bookmark_window::BookmarkWindow;
 use crate::debuglog::dlog;
-use crate::menu::{self, SPACINGS, ids};
+use crate::menu::{self, CHAPTER_ENDS, SPACINGS, ids};
 use crate::search_window::SearchWindow;
 use crate::sysfont;
 use crate::textbox::{Scroll, TextBox};
@@ -42,6 +42,8 @@ const AUTOSAVE: Duration = Duration::from_secs(10);
 const TURN_COOLDOWN: Duration = Duration::from_millis(400);
 /// 状态栏临时消息的显示时长。
 const FLASH_TIME: Duration = Duration::from_secs(3);
+/// wxTEXT_ALIGNMENT_CENTRE。
+const TEXT_ALIGNMENT_CENTRE: i32 = 2;
 const HINT: &str = "用“文件 → 打开”（Ctrl+O），或把 txt 文件拖进窗口。";
 
 thread_local! {
@@ -114,6 +116,8 @@ struct State {
     last_jump: Option<JumpKind>,
     /// 每次打开文件加一；后台加载完成时用它丢弃过期结果。
     load_generation: u64,
+    /// 每次按新规则重建目录加一；丢弃过期的重建结果。
+    toc_generation: u64,
     last_turn: Instant,
     dirty: bool,
     last_save: Instant,
@@ -227,6 +231,7 @@ pub fn launch(initial: Option<PathBuf>) {
             history: History::default(),
             last_jump: None,
             load_generation: 0,
+            toc_generation: 0,
             last_turn: Instant::now(),
             dirty: false,
             last_save: Instant::now(),
@@ -331,14 +336,14 @@ impl Reader {
 
     fn open(&self, path: PathBuf) {
         self.record_progress();
-        let generation = {
+        let (generation, toc_config) = {
             let mut s = self.state.borrow_mut();
             s.load_generation += 1;
-            s.load_generation
+            (s.load_generation, s.settings.toc.clone())
         };
         self.status.set_status_text(&format!("正在打开 {} …", path.display()), 0);
         std::thread::spawn(move || {
-            let result = Book::open(&path);
+            let result = Book::open(&path, &toc_config);
             call_after(Box::new(move || {
                 with_reader(|r| r.on_loaded(generation, path, result));
             }));
@@ -365,10 +370,7 @@ impl Reader {
             }
         };
 
-        let has_volumes = book.toc.iter().any(|e| e.kind == EntryKind::Volume);
-        *self.toc_labels.borrow_mut() = book.toc.iter().map(|e| toc_label(e, has_volumes)).collect();
-        self.toc_list.set_item_count(book.toc.len() as i64);
-        self.toc_list.refresh(true, None);
+        self.set_toc_list(&book);
 
         let offset = {
             let mut s = self.state.borrow_mut();
@@ -424,6 +426,66 @@ impl Reader {
         self.save_settings();
     }
 
+    fn set_toc_list(&self, book: &Book) {
+        let has_volumes = book.toc.iter().any(|e| e.kind == EntryKind::Volume);
+        *self.toc_labels.borrow_mut() = book.toc.iter().map(|e| toc_label(e, has_volumes)).collect();
+        self.toc_list.set_item_count(book.toc.len() as i64);
+        self.toc_list.refresh(true, None);
+    }
+
+    /// 章节规则变了：在后台用新规则重建当前书的目录，完成后换上，阅读位置不变。
+    fn rebuild_toc(&self) {
+        let Some(book) = self.book() else { return };
+        let (load_generation, toc_generation, config) = {
+            let mut s = self.state.borrow_mut();
+            s.toc_generation += 1;
+            (s.load_generation, s.toc_generation, s.settings.toc.clone())
+        };
+        self.status.set_status_text("正在重新识别章节…", 0);
+        std::thread::spawn(move || {
+            let rebuilt = book.retoc(&config);
+            call_after(Box::new(move || {
+                with_reader(|r| r.on_toc_rebuilt(load_generation, toc_generation, rebuilt));
+            }));
+            wake_up_idle();
+        });
+    }
+
+    fn on_toc_rebuilt(&self, load_generation: u64, toc_generation: u64, book: Book) {
+        {
+            let s = self.state.borrow();
+            // 期间换了书，或者规则又改了（后一次重建的结果会再来）。
+            if s.load_generation != load_generation || s.toc_generation != toc_generation {
+                return;
+            }
+        }
+        self.update_position();
+        let book = Arc::new(book);
+        let top = {
+            let mut s = self.state.borrow_mut();
+            let top = s.view.as_ref().map_or(0, |v| v.top_src);
+            s.book = Some(book.clone());
+            s.view = None;
+            top
+        };
+        self.set_toc_list(&book);
+        self.show_segment(book.segment_at(top), Target::Src(top));
+        // 分段变了，旧的搜索结果作废。
+        let search = self.search_window.borrow().clone();
+        if let Some(w) = search {
+            w.book_changed();
+        }
+        self.flash(&format!("目录已更新：{} 条，用时 {:.0?}", book.toc.len(), book.load_time));
+    }
+
+    fn edit_toc_rules(&self) {
+        let rules = self.state.borrow().settings.toc.rules.clone();
+        let Some(rules) = crate::toc_rules_dialog::edit(&self.frame, rules) else { return };
+        self.state.borrow_mut().settings.toc.rules = rules;
+        self.save_settings();
+        self.rebuild_toc();
+    }
+
     fn on_close(&self) {
         self.timer.stop();
         self.record_progress();
@@ -458,7 +520,10 @@ impl Reader {
         let Some(book) = self.book() else { return };
         let Some(seg) = book.segments.get(segment) else { return };
         let replacer = self.state.borrow().replacer.clone();
-        let rendered = render(&book.text, seg.range.clone(), &book.headings_in(segment), self.render_options(), &replacer);
+        let mut rendered = render(&book.text, seg.range.clone(), &book.headings_in(segment), self.render_options(), &replacer);
+        if book.ends_chapter(segment) {
+            rendered.add_chapter_end(self.state.borrow().settings.view.chapter_end);
+        }
         let disp = match target {
             Target::Start => 0,
             Target::End => rendered.units,
@@ -597,6 +662,14 @@ impl Reader {
             for span in &rendered.headings {
                 self.text.set_style(span.start as i64, span.end as i64, &heading);
             }
+        }
+
+        // 章末细线：浅灰、居中。
+        if let Some(span) = &rendered.end_marker {
+            let mut marker = TextAttr::new();
+            marker.set_text_colour(Colour::rgb(176, 176, 176));
+            marker.set_alignment(TEXT_ALIGNMENT_CENTRE);
+            self.text.set_style(span.start as i64, span.end as i64, &marker);
         }
     }
 
@@ -844,6 +917,17 @@ impl Reader {
             ids::BOOKMARK_LIST => self.show_bookmark_window(),
             ids::SEARCH => self.show_search_window(),
             ids::RULES => self.edit_replace_rules(),
+            ids::TOC_RULES => self.edit_toc_rules(),
+            ids::TOC_BUILTIN | ids::TOC_MID => {
+                {
+                    let toc = &mut self.state.borrow_mut().settings.toc;
+                    toc.builtin = self.menu_bar.is_item_checked(ids::TOC_BUILTIN);
+                    toc.mid_paragraph = self.menu_bar.is_item_checked(ids::TOC_MID);
+                }
+                self.sync_view_menu();
+                self.save_settings();
+                self.rebuild_toc();
+            }
             ids::LOCATE => {
                 self.set_toc_visible(true);
                 let current = self.state.borrow().view.as_ref().and_then(|v| v.toc_index);
@@ -867,6 +951,9 @@ impl Reader {
             id => {
                 if let Some(&(_, spacing)) = SPACINGS.iter().find(|(sid, _)| *sid == id) {
                     self.state.borrow_mut().settings.view.line_spacing = spacing;
+                    self.rerender();
+                } else if let Some(&(_, end)) = CHAPTER_ENDS.iter().find(|(eid, _)| *eid == id) {
+                    self.state.borrow_mut().settings.view.chapter_end = end;
                     self.rerender();
                 }
             }
@@ -945,7 +1032,7 @@ impl Reader {
 
     fn edit_replace_rules(&self) {
         let rules = self.replace_rules();
-        let Some(rules) = crate::rules_dialog::edit(&self.frame, rules) else { return };
+        let Some(rules) = crate::replace_rules_dialog::edit(&self.frame, rules) else { return };
         let (replacer, errors) = Replacer::compile(&rules);
         {
             let mut s = self.state.borrow_mut();
@@ -995,9 +1082,9 @@ impl Reader {
 
     /// 让菜单勾选状态与设置一致。
     fn sync_view_menu(&self) {
-        let (window, view) = {
+        let (window, view, toc) = {
             let s = self.state.borrow();
-            (s.settings.window.clone(), s.settings.view.clone())
+            (s.settings.window.clone(), s.settings.view.clone(), s.settings.toc.clone())
         };
         self.menu_bar.check_item(ids::TOGGLE_TOC, window.toc_visible);
         self.menu_bar.check_item(ids::REFLOW, view.reflow);
@@ -1007,6 +1094,12 @@ impl Reader {
         self.menu_bar.enable_item(ids::BLANK_LINE, view.reflow);
         let spacing = SPACINGS.iter().min_by_key(|(_, s)| (s - view.line_spacing).abs()).map_or(ids::SPACING_15, |&(id, _)| id);
         self.menu_bar.check_item(spacing, true);
+        if let Some(&(id, _)) = CHAPTER_ENDS.iter().find(|(_, e)| *e == view.chapter_end) {
+            self.menu_bar.check_item(id, true);
+        }
+        self.menu_bar.check_item(ids::TOC_BUILTIN, toc.builtin);
+        self.menu_bar.check_item(ids::TOC_MID, toc.mid_paragraph);
+        self.menu_bar.enable_item(ids::TOC_MID, toc.builtin);
     }
 
     fn refresh_recent_menu(&self) {

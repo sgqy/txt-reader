@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use reader_core::ChapterEnd;
 use wxdragon::prelude::*;
 
 pub mod ids {
@@ -22,6 +23,9 @@ pub mod ids {
     pub const SPACING_12: Id = ID_HIGHEST + 21;
     pub const SPACING_15: Id = ID_HIGHEST + 22;
     pub const SPACING_20: Id = ID_HIGHEST + 23;
+    pub const CHAPTER_END_LINE: Id = ID_HIGHEST + 24;
+    pub const CHAPTER_END_BLANK: Id = ID_HIGHEST + 25;
+    pub const CHAPTER_END_OFF: Id = ID_HIGHEST + 26;
 
     pub const PREV: Id = ID_HIGHEST + 30;
     pub const NEXT: Id = ID_HIGHEST + 31;
@@ -36,6 +40,9 @@ pub mod ids {
 
     pub const SEARCH: Id = ID_HIGHEST + 50;
     pub const RULES: Id = ID_HIGHEST + 51;
+    pub const TOC_BUILTIN: Id = ID_HIGHEST + 52;
+    pub const TOC_MID: Id = ID_HIGHEST + 53;
+    pub const TOC_RULES: Id = ID_HIGHEST + 54;
 
     pub const ABOUT: Id = ID_ABOUT;
 
@@ -47,6 +54,13 @@ pub mod ids {
 /// 行距菜单项与设置值（十分之一行）的对应关系。
 pub const SPACINGS: [(Id, i32); 4] =
     [(ids::SPACING_10, 10), (ids::SPACING_12, 12), (ids::SPACING_15, 15), (ids::SPACING_20, 20)];
+
+/// 章末标记菜单项与设置值的对应关系。
+pub const CHAPTER_ENDS: [(Id, ChapterEnd); 3] = [
+    (ids::CHAPTER_END_LINE, ChapterEnd::Line),
+    (ids::CHAPTER_END_BLANK, ChapterEnd::BlankLines),
+    (ids::CHAPTER_END_OFF, ChapterEnd::Off),
+];
 
 /// “最近打开”子菜单在“文件”菜单中的位置。
 pub const RECENT_MENU_POS: usize = 1;
@@ -80,6 +94,12 @@ pub fn build_menu_bar(recent: &[PathBuf]) -> MenuBar {
         .append_item(ids::FONT_SMALLER, "缩小字号(&-)\tCtrl+-", "字号减 1")
         .build();
     view.append_submenu(spacing, "行距(&S)", "行距");
+    let chapter_end = Menu::builder()
+        .append_radio_item(ids::CHAPTER_END_LINE, "细线(&L)", "章末空一行后画一条浅色细线")
+        .append_radio_item(ids::CHAPTER_END_BLANK, "三个空行(&B)", "章末空三行")
+        .append_radio_item(ids::CHAPTER_END_OFF, "无(&N)", "章末不加标记")
+        .build();
+    view.append_submenu(chapter_end, "章末标记(&E)", "一章结束处的提醒");
 
     let go = Menu::builder()
         .append_item(ids::BACK, "后退(&B)\tAlt+Left", "回到跳转前的位置")
@@ -99,10 +119,17 @@ pub fn build_menu_bar(recent: &[PathBuf]) -> MenuBar {
         .append_item(ids::BOOKMARK_LIST, "书签列表(&L)...\tCtrl+B", "查看、跳转、删除本书的书签")
         .build();
 
+    let toc = Menu::builder()
+        .append_check_item(ids::TOC_BUILTIN, "内置规则(&B)", "识别“第…章/回/节/卷”和序章、番外等标题")
+        .append_check_item(ids::TOC_MID, "识别段落中间的标题(&M)", "内置规则也认段落中间的标题，要求章号与前后章衔接")
+        .append_separator()
+        .append_item(ids::TOC_RULES, "自定义规则(&R)...\tCtrl+J", "用正则表达式添加或排除章节标题")
+        .build();
     let tools = Menu::builder()
         .append_item(ids::SEARCH, "全文搜索(&F)...\tCtrl+F", "在全书中搜索文字或正则表达式")
         .append_item(ids::RULES, "替换规则(&R)...\tCtrl+H", "设置显示时替换的文字（不改文件）")
         .build();
+    tools.append_submenu(toc, "章节识别(&C)", "章节标题的识别规则");
 
     let help = Menu::builder().append_item(ids::ABOUT, "关于(&A)", "关于本程序").build();
 

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::decode;
-use crate::toc::{self, EntryKind, TocEntry};
+use crate::toc::{self, EntryKind, TocConfig, TocEntry};
 
 /// 单段上限：超过的章节（或没有章节的整本书）按换行切开。
 pub const MAX_SEGMENT_BYTES: usize = 256 * 1024;
@@ -57,7 +57,7 @@ impl std::fmt::Display for LoadError {
 impl std::error::Error for LoadError {}
 
 impl Book {
-    pub fn open(path: &Path) -> Result<Book, LoadError> {
+    pub fn open(path: &Path, config: &TocConfig) -> Result<Book, LoadError> {
         let started = Instant::now();
         let bytes = std::fs::read(path).map_err(LoadError::Io)?;
         if bytes.is_empty() {
@@ -65,7 +65,7 @@ impl Book {
         }
         let file_size = bytes.len() as u64;
         let decoded = decode::decode(bytes);
-        let mut book = Book::from_text(decoded.text);
+        let mut book = Book::from_text_with(decoded.text, config);
         book.path = path.to_path_buf();
         book.file_size = file_size;
         book.encoding = decoded.encoding;
@@ -74,13 +74,13 @@ impl Book {
         Ok(book)
     }
 
-    /// 从已解码文本构建（测试和内部使用）。
+    /// 从已解码文本构建，只用内置章节规则（测试和内部使用）。
     pub fn from_text(text: String) -> Book {
-        let mut toc = toc::detect(&text);
-        if toc.is_empty() {
-            toc = split_parts(&text);
-        }
-        let segments = build_segments(&text, &toc);
+        Book::from_text_with(text, &TocConfig::default())
+    }
+
+    pub fn from_text_with(text: String, config: &TocConfig) -> Book {
+        let (toc, segments) = index(&text, config);
         Book {
             path: PathBuf::new(),
             file_size: text.len() as u64,
@@ -90,6 +90,31 @@ impl Book {
             toc,
             segments,
             load_time: Duration::ZERO,
+        }
+    }
+
+    /// 用新的章节规则重建目录和分段，得到一本新书（复制一份文本）。偏移不变，阅读位置、书签仍然有效。
+    pub fn retoc(&self, config: &TocConfig) -> Book {
+        let started = Instant::now();
+        let (toc, segments) = index(&self.text, config);
+        Book {
+            path: self.path.clone(),
+            file_size: self.file_size,
+            encoding: self.encoding.clone(),
+            had_decode_errors: self.had_decode_errors,
+            text: self.text.clone(),
+            toc,
+            segments,
+            load_time: started.elapsed(),
+        }
+    }
+
+    /// 这一段是否是一章的结尾（后面是新的目录条目，或者是全书最后一段）。
+    /// 超长章节切出来的前几段不算。
+    pub fn ends_chapter(&self, segment: usize) -> bool {
+        match self.segments.get(segment + 1) {
+            None => true,
+            Some(next) => self.toc.get(next.toc_index).is_some_and(|e| e.offset == next.range.start),
         }
     }
 
@@ -137,6 +162,16 @@ impl Book {
         }
         o
     }
+}
+
+/// 识别目录并分段。没有识别到任何标题时按长度切成若干“部分”。
+fn index(text: &str, config: &TocConfig) -> (Vec<TocEntry>, Vec<Segment>) {
+    let mut toc = toc::detect_with(text, config);
+    if toc.is_empty() {
+        toc = split_parts(text);
+    }
+    let segments = build_segments(text, &toc);
+    (toc, segments)
 }
 
 /// 没有识别到任何标题时，按长度切成若干“部分”，让目录仍然可用。
@@ -247,6 +282,27 @@ mod tests {
         let book = Book::from_text(text);
         assert_eq!(book.segments.len(), 2);
         assert!(book.text[book.segments[0].range.clone()].ends_with("最后一段。"));
+    }
+
+    #[test]
+    fn chapter_end_only_after_last_part_of_a_chapter() {
+        // 第一章超过单段上限，被切成两段；只有第二段是章尾。
+        let long = "　　很长的一章里的一行正文。\n".repeat(MAX_SEGMENT_BYTES / 40 + 100);
+        let book = Book::from_text(format!("第一章 甲\n{long}第二章 乙\n正文。\n"));
+        assert_eq!(book.segments.len(), 3);
+        assert!(!book.ends_chapter(0));
+        assert!(book.ends_chapter(1));
+        assert!(book.ends_chapter(2));
+    }
+
+    #[test]
+    fn retoc_keeps_text_and_changes_entries() {
+        let book = Book::from_text("第一章 甲\n正文。\n※第二话※\n正文。\n".into());
+        assert_eq!(book.toc.len(), 1);
+        let config = TocConfig { rules: vec![crate::TocRule { pattern: "※第.话※".into(), ..Default::default() }], ..Default::default() };
+        let rebuilt = book.retoc(&config);
+        assert_eq!(rebuilt.text, book.text);
+        assert_eq!(rebuilt.toc.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["第一章 甲", "※第二话※"]);
     }
 
     #[test]

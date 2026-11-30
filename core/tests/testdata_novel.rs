@@ -46,7 +46,7 @@ fn generated_novel() {
         return;
     }
     let started = Instant::now();
-    let book = Book::open(&path).expect("打开测试小说");
+    let book = Book::open(&path, &Default::default()).expect("打开测试小说");
     eprintln!(
         "加载 {:.1} MiB，编码 {}，目录 {} 条，分段 {} 段，用时 {:.2?}",
         book.file_size as f64 / 1048576.0,

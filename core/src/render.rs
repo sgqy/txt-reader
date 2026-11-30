@@ -11,8 +11,27 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 use crate::replace::Replacer;
 use crate::toc::is_blank;
+
+/// 章末标记：在一章最后一段之后提醒“这一章完了”。只用于显示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ChapterEnd {
+    /// 空一行后画一条居中的浅色细线（由框线字符组成）。
+    #[default]
+    #[serde(rename = "line")]
+    Line,
+    /// 空三行。
+    #[serde(rename = "blank")]
+    BlankLines,
+    #[serde(rename = "none")]
+    Off,
+}
+
+/// 细线的文字：框线字符在常见中文字体里首尾相接，看起来是一条连续的细线。
+pub const CHAPTER_END_LINE: &str = "────────────────";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderOptions {
@@ -45,10 +64,31 @@ pub struct Rendered {
     pub wrap_width: Option<usize>,
     /// 标题在显示文字中的范围（UTF-16 码元），供界面加粗。只有整理排版时才有。
     pub headings: Vec<Range<usize>>,
+    /// 章末细线的范围（UTF-16 码元），供界面设成浅色、居中。
+    pub end_marker: Option<Range<usize>>,
     anchors: Vec<Anchor>,
 }
 
 impl Rendered {
+    /// 在末尾加章末标记。标记在最后一个锚点之后，不影响位置映射。
+    pub fn add_chapter_end(&mut self, kind: ChapterEnd) {
+        match kind {
+            ChapterEnd::Off => {}
+            ChapterEnd::BlankLines => self.append("\n\n\n"),
+            ChapterEnd::Line => {
+                self.append("\n\n");
+                let start = self.units;
+                self.append(CHAPTER_END_LINE);
+                self.end_marker = Some(start..self.units);
+            }
+        }
+    }
+
+    fn append(&mut self, s: &str) {
+        self.text.push_str(s);
+        self.units += s.encode_utf16().count();
+    }
+
     /// 显示位置 → 原文字节偏移（锚点之间按比例插值，结果不一定在字符边界上）。
     pub fn to_src(&self, disp: usize) -> usize {
         let i = self.anchors.partition_point(|a| a.disp <= disp).saturating_sub(1);
@@ -152,7 +192,7 @@ pub fn render(
         out.anchors.pop();
     }
     out.anchor(range.end);
-    Rendered { text: out.text, units: out.units, wrap_width, headings: out.headings, anchors: out.anchors }
+    Rendered { text: out.text, units: out.units, wrap_width, headings: out.headings, end_marker: None, anchors: out.anchors }
 }
 
 struct Output {
@@ -576,6 +616,26 @@ mod tests {
         assert_eq!(r.find_near("不存在", 0), None);
         assert_eq!(r.excerpt(0, 3), "林凡来"); // 跳过标题行
         assert_eq!(r.excerpt(6, 10), "林凡来了。"); // 从空行开始时取下一行
+    }
+
+    #[test]
+    fn chapter_end_markers() {
+        let text = "第一章 甲\n正文。";
+        let book = Book::from_text(text.to_string());
+        let base = render(&book.text, book.segments[0].range.clone(), &book.headings_in(0), RenderOptions::default(), &Replacer::default());
+        let mut blank = base.clone();
+        blank.add_chapter_end(ChapterEnd::BlankLines);
+        assert_eq!(blank.text, format!("{}\n\n\n", base.text));
+        assert_eq!(blank.end_marker, None);
+        let mut line = base.clone();
+        line.add_chapter_end(ChapterEnd::Line);
+        assert!(line.text.ends_with(&format!("。\n\n{CHAPTER_END_LINE}")));
+        assert_eq!(line.units, line.text.encode_utf16().count());
+        let marker = line.end_marker.clone().unwrap();
+        assert_eq!(marker.len(), CHAPTER_END_LINE.chars().count());
+        // 标记部分映射回段尾。
+        assert_eq!(line.to_src(line.units), text.len());
+        assert_eq!(line.to_disp(text.len()), base.units);
     }
 
     #[test]

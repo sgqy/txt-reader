@@ -5,13 +5,19 @@
 //! - 标题可以接在上一段句末之后（同一行），也可以后面直接跟正文；
 //! - 卷名和章名可以挤在同一行；
 //! - “弟”代“第”、“张”代“章”、“白”代“百”这类输入错误，只有章号和前后章衔接上时才接受；
-//! - 正文里的“第三回合，……”“翻到第三章……”不会被当成标题。
+//! - 正文里的“第三回合，……”“翻到第三章……”不会被当成标题；
+//! - 可选：段落中间的标题（前面不是句末标点），只在章号与前后章严格衔接时接受。
+//!
+//! 内置规则之外还可以加自定义正则规则（[`TocRule`]）：匹配到的文字当作章标题或卷标题，
+//! 或者标记为“不是标题”，排除内置规则的误判。见 [`detect_with`]。
 //!
 //! 偏移全部是 UTF-8 字节偏移。
 
+use std::ops::Range;
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
@@ -79,12 +85,103 @@ const COMMA_TITLE_MAX_CHARS: usize = 15;
 /// 标题里单个空白之后的部分最多这么多字（如“风起 (上)”），再长就是同行正文。
 const SPACED_TITLE_PART_CHARS: usize = 6;
 
+/// 每条自定义规则最多收这么多个匹配，防止 `.` 这类规则把整本书切成碎片。
+const MAX_RULE_MATCHES: usize = 100_000;
+
+/// 章节识别的设置：内置规则开关和自定义规则。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TocConfig {
+    /// 使用内置的“第…章/回/节/卷”和序章、番外等识别。
+    pub builtin: bool,
+    /// 内置识别也接受段落中间的标题（要求章号与前后章严格衔接）。
+    pub mid_paragraph: bool,
+    pub rules: Vec<TocRule>,
+}
+
+impl Default for TocConfig {
+    fn default() -> Self {
+        TocConfig { builtin: true, mid_paragraph: true, rules: Vec::new() }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleKind {
+    /// 匹配到的文字是章标题。
+    #[default]
+    Chapter,
+    /// 匹配到的文字是卷标题。
+    Volume,
+    /// 匹配到的文字不是标题：落在其中的内置识别结果被丢弃。
+    Exclude,
+}
+
+/// 自定义章节规则。正则按多行模式匹配（`^`、`$` 匹配行首行尾），可以出现在段落中间。
+/// 有名为 `title` 的分组时，标题取该分组，否则取整个匹配。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TocRule {
+    pub enabled: bool,
+    pub kind: RuleKind,
+    pub pattern: String,
+    pub note: String,
+}
+
+impl Default for TocRule {
+    fn default() -> Self {
+        TocRule { enabled: true, kind: RuleKind::Chapter, pattern: String::new(), note: String::new() }
+    }
+}
+
+impl TocRule {
+    pub fn compile(&self) -> Result<Regex, String> {
+        if self.pattern.is_empty() {
+            return Err("正则为空".into());
+        }
+        RegexBuilder::new(&self.pattern).multi_line(true).crlf(true).build().map_err(|e| e.to_string())
+    }
+
+    /// 在 `text` 里试用：返回匹配数和前 `limit` 个标题（排除规则返回匹配到的文字）。
+    pub fn preview(&self, text: &str, limit: usize) -> Result<(usize, Vec<String>), String> {
+        let re = self.compile()?;
+        let mut count = 0;
+        let mut samples = Vec::new();
+        for caps in re.captures_iter(text).take(MAX_RULE_MATCHES) {
+            let Some(span) = title_span(text, &caps) else { continue };
+            count += 1;
+            if samples.len() < limit {
+                samples.push(normalize_title(&text[span]));
+            }
+        }
+        Ok((count, samples))
+    }
+}
+
+/// 匹配里的标题范围：`title` 分组或整个匹配，去掉首尾空白。空的返回 `None`。
+fn title_span(text: &str, caps: &regex::Captures) -> Option<Range<usize>> {
+    let m = caps.name("title").or_else(|| caps.get(0))?;
+    let span = trim_span(text, m.range());
+    (!span.is_empty()).then_some(span)
+}
+
+/// 去掉范围首尾的空白和换行。
+fn trim_span(text: &str, range: Range<usize>) -> Range<usize> {
+    let is_space = |c: char| is_blank(c) || c == '\r' || c == '\n';
+    let s = &text[range.clone()];
+    let lead = s.len() - s.trim_start_matches(is_space).len();
+    let trimmed = s.trim_matches(is_space);
+    range.start + lead..range.start + lead + trimmed.len()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Placement {
     /// 行首（前面只有空白），或紧跟在同一行上一个标题之后。
     LineStart,
     /// 接在上一段句末之后。
     AfterSentence,
+    /// 段落中间，前面不是句末标点。
+    MidParagraph,
 }
 
 #[derive(Debug, Clone)]
@@ -101,11 +198,76 @@ impl Candidate {
     }
 }
 
-/// 识别全文目录。结果按偏移排序；第一个标题前有实际内容时，开头会有一个 `Front` 条目。
+/// 用默认设置（只有内置规则）识别全文目录。
 pub fn detect(text: &str) -> Vec<TocEntry> {
-    let mut candidates = collect_candidates(text);
-    candidates.sort_by_key(|c| c.entry.title_start);
-    let mut entries = filter_by_sequence(candidates);
+    detect_with(text, &TocConfig::default())
+}
+
+/// 识别全文目录。结果按偏移排序；第一个标题前有实际内容时，开头会有一个 `Front` 条目。
+///
+/// 顺序：内置识别 → 去掉落在排除规则匹配里的结果 → 加入自定义规则的结果（与内置结果重叠时以自定义为准）。
+/// 编译失败的自定义规则跳过（界面在保存前会检查）。
+pub fn detect_with(text: &str, config: &TocConfig) -> Vec<TocEntry> {
+    let mut entries = Vec::new();
+    if config.builtin {
+        let mut candidates = collect_candidates(text, config.mid_paragraph);
+        candidates.sort_by_key(|c| c.entry.title_start);
+        entries = filter_by_sequence(candidates);
+    }
+
+    let rules: Vec<(RuleKind, Regex)> = config
+        .rules
+        .iter()
+        .filter(|r| r.enabled)
+        .filter_map(|r| r.compile().ok().map(|re| (r.kind, re)))
+        .collect();
+
+    let mut excluded: Vec<Range<usize>> = Vec::new();
+    for (_, re) in rules.iter().filter(|(k, _)| *k == RuleKind::Exclude) {
+        excluded.extend(re.find_iter(text).take(MAX_RULE_MATCHES).filter(|m| !m.is_empty()).map(|m| m.range()));
+    }
+    if !excluded.is_empty() {
+        entries.retain(|e| !excluded.iter().any(|r| r.contains(&e.title_start)));
+    }
+
+    let mut custom = Vec::new();
+    for (kind, re) in rules.iter().filter(|(k, _)| *k != RuleKind::Exclude) {
+        for caps in re.captures_iter(text).take(MAX_RULE_MATCHES) {
+            let Some(title) = title_span(text, &caps) else { continue };
+            // 匹配占满一整行时，整行都是标题行（如“※第三话※”，两边的装饰不留在正文里）；
+            // 在段落中间时只把标题文字切出来。目录里显示的总是 title 分组。
+            let whole = trim_span(text, caps.get(0).map_or(title.clone(), |m| m.range()));
+            let whole_line = line_start(text, whole.start);
+            let full_line = text[whole_line..whole.start].chars().all(is_blank)
+                && line_after(text, whole.end).chars().all(is_blank);
+            let span = if full_line { whole } else { title.clone() };
+            if excluded.iter().any(|r| r.contains(&span.start)) {
+                continue;
+            }
+            let span_line = line_start(text, span.start);
+            let at_line_start = text[span_line..span.start].chars().all(is_blank);
+            let title_text = &text[title];
+            custom.push(TocEntry {
+                offset: if at_line_start { span_line } else { span.start },
+                title_start: span.start,
+                title_end: span.end,
+                title: normalize_title(title_text),
+                kind: if *kind == RuleKind::Volume { EntryKind::Volume } else { EntryKind::Chapter },
+                number: HEADING.captures(title_text).and_then(|c| parse_number(&c[2])),
+            });
+        }
+    }
+    if !custom.is_empty() {
+        // 自定义结果优先：去掉与它们标题范围重叠的内置结果。
+        custom.sort_by_key(|e| e.title_start);
+        custom.dedup_by_key(|e| e.title_start);
+        entries.retain(|e| {
+            let i = custom.partition_point(|c| c.title_end <= e.title_start);
+            custom.get(i).is_none_or(|c| c.title_start >= e.title_end.max(e.title_start + 1))
+        });
+        entries.extend(custom);
+        entries.sort_by_key(|e| e.title_start);
+    }
 
     if let Some(first) = entries.first()
         && !text[..first.offset].trim_matches(|c: char| is_blank(c) || c == '\r' || c == '\n').is_empty()
@@ -125,7 +287,7 @@ pub fn detect(text: &str) -> Vec<TocEntry> {
     entries
 }
 
-fn collect_candidates(text: &str) -> Vec<Candidate> {
+fn collect_candidates(text: &str, mid_paragraph: bool) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
 
     for caps in HEADING.captures_iter(text) {
@@ -149,6 +311,7 @@ fn collect_candidates(text: &str) -> Vec<Candidate> {
             match before.chars().next_back() {
                 _ if after_heading => Placement::LineStart,
                 Some(c) if ends_sentence(c) && kind == EntryKind::Chapter => Placement::AfterSentence,
+                Some(_) if mid_paragraph && kind == EntryKind::Chapter && !typo => Placement::MidParagraph,
                 _ => continue,
             }
         };
@@ -348,8 +511,10 @@ fn filter_by_sequence(candidates: Vec<Candidate>) -> Vec<TocEntry> {
             false
         } else {
             let n = c.entry.number.unwrap_or(0);
-            let fits_prev = last_number.is_some_and(|p| n > p && n <= p + 2);
-            let fits_next = next_strong_number[i].is_some_and(|q| n < q && n + 2 >= q);
+            // 段落中间的候选最容易是正文里提到的章号，只接受严格的下一章（或后一章的前一章）。
+            let slack = if c.placement == Placement::MidParagraph { 1 } else { 2 };
+            let fits_prev = last_number.is_some_and(|p| n > p && n <= p + slack);
+            let fits_next = next_strong_number[i].is_some_and(|q| n < q && n + slack >= q);
             fits_prev || fits_next
         };
         if !keep {
@@ -526,5 +691,82 @@ mod tests {
             titles(text),
             ["第一章 开始", "第二章 大功告成", "第三章:真相大白", "第4章 夺宝藏经阁", "第五章 风起 (上)", "第六章"]
         );
+    }
+
+    fn titles_with(text: &str, config: &TocConfig) -> Vec<String> {
+        detect_with(text, config).into_iter().map(|e| e.title).collect()
+    }
+
+    #[test]
+    fn mid_paragraph_titles_need_exact_sequence() {
+        let text = "第一章 甲\n他转身离开 第二章 风起云涌 林凡推开门，走了出去。\n\
+                    他想起 第九章 旧事 心中一动。\n他走了第三章夜探\n第四章 丁\n";
+        let on = TocConfig::default();
+        assert_eq!(titles_with(text, &on), ["第一章 甲", "第二章 风起云涌", "第三章夜探", "第四章 丁"]);
+        let toc = detect_with(text, &on);
+        assert_eq!(toc[1].offset, text.find("第二章").unwrap());
+        let off = TocConfig { mid_paragraph: false, ..Default::default() };
+        assert_eq!(titles_with(text, &off), ["第一章 甲", "第四章 丁"]);
+    }
+
+    #[test]
+    fn custom_rules_add_and_exclude() {
+        let text = "第一章 甲\n正文。\n第二回合\n正文。※卷二 风云※ 正文继续，Chapter 3: Night 夜里。\n第四章 丁\n";
+        let rule = |kind, pattern: &str| TocRule { kind, pattern: pattern.into(), ..Default::default() };
+        let config = TocConfig {
+            rules: vec![
+                rule(RuleKind::Exclude, "^第二回合$"),
+                rule(RuleKind::Volume, r"※(?P<title>卷\S+ \S+)※"),
+                rule(RuleKind::Chapter, r"Chapter \d+: \w+"),
+            ],
+            ..Default::default()
+        };
+        let toc = detect_with(text, &config);
+        let got: Vec<_> = toc.iter().map(|e| (e.title.as_str(), e.kind)).collect();
+        assert_eq!(
+            got,
+            [
+                ("第一章 甲", EntryKind::Chapter),
+                ("卷二 风云", EntryKind::Volume),
+                ("Chapter 3: Night", EntryKind::Chapter),
+                ("第四章 丁", EntryKind::Chapter)
+            ]
+        );
+        // 段落中间的自定义标题从标题本身开始。
+        assert_eq!(toc[1].offset, text.find("卷二").unwrap());
+        // 不加排除规则时，“第二回合”这种短行会被内置规则当成标题。
+        assert!(titles(text).contains(&"第二回合".to_string()));
+    }
+
+    #[test]
+    fn decorated_title_line_belongs_to_the_new_chapter() {
+        let text = "第一章 甲\n正文。\n※第二话※\n正文。\n";
+        let config = TocConfig { rules: vec![TocRule { pattern: r"^※(?P<title>第.话)※$".into(), ..Default::default() }], ..Default::default() };
+        let toc = detect_with(text, &config);
+        let e = &toc[1];
+        assert_eq!(e.title, "第二话"); // 目录里只显示标题分组
+        assert_eq!(e.offset, text.find("※第二话").unwrap()); // 两个 ※ 都归新的一章
+        assert_eq!(&text[e.title_start..e.title_end], "※第二话※"); // 整行作为标题行显示
+    }
+
+    #[test]
+    fn builtin_can_be_turned_off_and_custom_overrides_builtin() {
+        let text = "第一章 甲\n正文。\n第二章 乙丙丁\n正文。\n";
+        let only_custom = TocConfig {
+            builtin: false,
+            rules: vec![TocRule { pattern: r"^第.章".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(titles_with(text, &only_custom), ["第一章", "第二章"]);
+        let both = TocConfig { rules: only_custom.rules.clone(), ..Default::default() };
+        assert_eq!(titles_with(text, &both), ["第一章", "第二章"]);
+    }
+
+    #[test]
+    fn rule_preview_and_validation() {
+        let rule = TocRule { pattern: r"第(?P<title>\d+)次".into(), ..Default::default() };
+        assert_eq!(rule.preview("第1次，第22次，第3次", 2), Ok((3, vec!["1".into(), "22".into()])));
+        assert!(TocRule { pattern: "(".into(), ..Default::default() }.compile().is_err());
+        assert!(TocRule::default().compile().is_err());
     }
 }

@@ -10,7 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::render::ChapterEnd;
 use crate::replace::ReplaceRule;
+use crate::toc::TocConfig;
 
 pub const MAX_RECENT: usize = 10;
 pub const MAX_BOOKS: usize = 200;
@@ -24,6 +26,8 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     /// 显示时的替换规则，按顺序应用，对所有书生效。
     pub replace_rules: Vec<ReplaceRule>,
+    /// 章节识别：内置规则开关和自定义规则，对所有书生效。
+    pub toc: TocConfig,
     /// 每本书的阅读进度和书签。
     pub books: Vec<BookProgress>,
 }
@@ -57,6 +61,8 @@ pub struct ViewSettings {
     pub indent: bool,
     /// 整理排版时段间空一行。
     pub blank_line: bool,
+    /// 章末标记：细线、三个空行或不加。
+    pub chapter_end: ChapterEnd,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -121,6 +127,7 @@ impl Default for ViewSettings {
             reflow: true,
             indent: true,
             blank_line: false,
+            chapter_end: ChapterEnd::default(),
         }
     }
 }
